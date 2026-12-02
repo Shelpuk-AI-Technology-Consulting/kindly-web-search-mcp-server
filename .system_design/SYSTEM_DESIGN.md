@@ -22,7 +22,7 @@ others depend on:
 | Component | File | Obligation |
 |---|---|---|
 | Parent fetch | `scrape/universal_html.py` (`fetch_html_via_nodriver`) | Acquire a slot, spawn the worker, restart the slot on a failure that indicates a poisoned browser, release the slot exactly once |
-| Pool | `scrape/chromium_pool.py` (`ChromiumPool`, `ChromiumSlot`) | Launch Chromium, hand out one slot at a time, probe liveness before reuse, terminate on request, close a browser left idle when configured, handing out a running browser before an empty slot while it is (§1.6) |
+| Pool | `scrape/chromium_pool.py` (`ChromiumPool`, `ChromiumSlot`) | Launch Chromium, hand out one slot at a time, probe liveness before reuse, terminate on request, close a browser left idle when configured, handing out a running browser before an empty slot while it is (§1.6), and close every browser when the process is told to stop (§1.7) |
 | Worker | `scrape/nodriver_worker.py` (`_fetch_html`, reuse branch) | Connect to the slot's DevTools endpoint, obtain a page target, navigate, extract, and leave the browser as it found it |
 | Chromium | — | Outlive its last tab, and refuse a tab with no window to put it in |
 
@@ -268,6 +268,286 @@ The close is invisible until the next request pays for it, so that request's
 diagnostics carry `pool.slot_idle_closed`. It is reported there and not when the
 timer fires, because the request that released the slot has finished by then,
 and its diagnostics with it.
+
+### 1.7 Ending: no browser outlives the process that started it
+
+**The defect this section exists for.** Found on a fleet of Linux VMs: 196
+headless Chromium browsers started by this server and still running with parent
+PID 1, the oldest 44 days old. On one VM they filled 24 GB of swap and froze it.
+
+Every one of them had lost its parent without being closed. Chromium is started
+with `start_new_session` so that one `killpg` reaches its renderers
+(`_terminate_process`), and the same choice means nothing that ends the server
+reaches the browser: not a terminal hangup, not a signal sent to the server's
+process group. The only cleanup was `atexit`, and Python does not run exit
+handlers "when the program is killed by a signal not handled by Python" (the
+`atexit` documentation). Measured on the real stdio server: `SIGTERM` ended it
+at once and the exit handler never ran.
+
+Three ways a launching process ends, and what closes its browser in each:
+
+| The launching process... | What closes the browser | Where |
+|---|---|---|
+| returns normally (stdin closed, serving finished) | `atexit` runs `ChromiumPool.shutdown_sync`, as before | everywhere |
+| receives `SIGTERM`, `SIGHUP` or `SIGINT` | a signal handler runs `shutdown_sync`, then the process dies of that signal | POSIX |
+| is killed outright (`SIGKILL`, the OOM killer, a crash) | the kernel sends the browser `SIGKILL`, and the worker too | Linux |
+
+#### Told to stop: `SIGTERM`, `SIGHUP`, `SIGINT`
+
+`server.main` serves inside `chromium_pool.close_browsers_on_termination()`. While
+it is in force the three signals run `_close_browsers_and_die`, which does its
+work synchronously and **never returns**:
+
+1. ignores the three signals, so a second one cannot re-enter a half-finished
+   shutdown;
+2. runs `shutdown_sync` on the pool, if one was ever created. That reaches
+   every slot and every browser still being retired (§1.6);
+3. restores the signal's default action and raises it again with
+   `signal.raise_signal`, so the process dies *of the signal* and its parent
+   sees the true cause. `raise_signal` and not `os.kill(os.getpid(), ...)`: it
+   is delivered to this thread before it returns, so step 4 cannot win a race;
+4. calls `os._exit(128 + signal)`. Reached only by PID 1 of a container, where
+   the kernel ignores a signal whose action is the default one.
+
+Steps 3 and 4 sit in a `finally`, so a shutdown that raised still ends the
+process. The handler writes nothing: no log line, no diagnostics, nothing on
+stdout, which in stdio mode is the protocol stream.
+
+**How long it takes.** `terminate_sync` sends the browser `SIGTERM`, waits
+0.2 s and sends `SIGKILL`, one browser after another. The pool holds at most 10
+slots, so the bound is about 2 s plus 0.2 s per browser being retired, and
+0.2 s for the default pool of one.
+
+**Why the handler does not ask the event loop to unwind**, which is what
+`sys.exit()` in a handler or the default `KeyboardInterrupt` would do, and what
+`atexit` would then finish. Measured against the real stdio server with its
+stdin held open, as an MCP client holds it (mcp 1.30.0, anyio 4.16.0, CPython
+3.13.7, Linux):
+
+| Signal and handling | Result |
+|---|---|
+| `SIGTERM`, default action | dead at once, `atexit` not run: the leak |
+| `SIGINT`, Python's default handler | still running after 8 s; a second `SIGINT` changes nothing |
+| `SIGTERM`, handler raising `SystemExit` | still running after 8 s; a second one aborts the interpreter (`SIGABRT`) |
+
+The stdio transport reads stdin in a worker thread (`anyio.wrap_file`, so
+`to_thread.run_sync`), and such a read cannot be cancelled. Unwinding cancels
+every task and then waits for that thread, which waits for a line the client is
+not going to send. So an orderly unwind is not available on the transport most
+users run, and a stop that hangs ends in the `SIGKILL` this section is about.
+`loop.add_signal_handler` has the same problem and needs the loop, which FastMCP
+and uvicorn create internally.
+
+**Why `SIGINT` is included**, although Python handles it: the second row. The
+asyncio runner replaces the `SIGINT` handler only when it is still Python's
+default one, so ours stays in force under `anyio.run`.
+
+**Only a default disposition is replaced**: `SIG_DFL`, or for `SIGINT` Python's
+own `signal.default_int_handler`. A signal that is ignored when the server
+starts stays ignored: `nohup`, or a shell that started the server in the
+background, asked for that. A handler somebody else installed is left alone.
+
+**uvicorn (the HTTP transports) goes first, then this.** While it serves,
+uvicorn replaces the `SIGINT` and `SIGTERM` handlers with its own, waits for
+open connections to finish, puts the previous handlers back and raises the
+captured signal again (`Server.capture_signals`, read in uvicorn 0.55.0). The
+previous handler is now ours, so the pool is closed after uvicorn's graceful
+shutdown. Before this change the re-raise met the default action and the pooled
+browser leaked. uvicorn does not capture `SIGHUP`; ours handles it directly.
+
+**`atexit` never runs on this path**, because the process dies of a signal or in
+`os._exit`, so nothing is shut down twice. `shutdown_sync` is idempotent in any
+case: a slot it has emptied is skipped.
+
+**The handlers are removed when serving returns**, so a caller that runs
+`server.main` in its own process — the tests do — is left as it was. They are
+not installed off the main thread, where `signal.signal` raises, nor on Windows,
+where a stop request is `TerminateProcess` and reaches no handler. Ctrl-C there
+keeps the `KeyboardInterrupt` path it had.
+
+**Two visible changes in how the server ends**, both deliberate:
+
+- Over HTTP, Ctrl-C used to end the server with exit status 0, because uvicorn
+  swallowed the `KeyboardInterrupt` its re-raise produced. It now ends of
+  `SIGINT`, as it already did of `SIGTERM`.
+- As PID 1 of a container (the published image's `ENTRYPOINT`), `docker stop`
+  over HTTP used to exit 0: uvicorn's re-raise was ignored, serving returned and
+  `atexit` closed the pool. It now exits 143. Over stdio the same container used
+  to ignore `SIGTERM` altogether until Docker killed it, and now stops at once.
+  Measured as PID 1 of a PID namespace (`unshare --pid --fork`, `SIGTERM` sent
+  from outside it), not in the published image: exit status 143 after 0.22 s on
+  stdio and 0.37 s on HTTP, the browser asked to close, its directory removed.
+
+**Measured with a real browser**: the real `server.main` on stdio with stdin
+held open, the real pool, Chrome for Testing 147, once with `--no-sandbox` (the
+default) and once with the sandbox on. For each of the three signals the server
+was dead of that signal in 0.22 s, none of the browser's 10 to 12 processes was
+left, and the profile directory was gone.
+
+#### Killed: the kernel closes the browser (Linux)
+
+Nothing in a process runs when it is killed with `SIGKILL`, so this half is the
+kernel's: `prctl(PR_SET_PDEATHSIG, SIGKILL)` asks for a signal when the parent
+dies. The setting is cleared in the child of a `fork`, so it cannot be inherited
+from the server; each process has to make the call itself, after it exists.
+`scrape/parent_death.py` holds both ways of doing that.
+
+**A browser is started through a wrapper.** `nodriver_worker._launch_chromium`
+— every browser, pooled (launched by the server) and one-shot (launched by the
+worker) — spawns
+
+```
+python -P -S parent_death.py <pid of the launching process> <browser> <args...>
+```
+
+The wrapper makes the call, exits if its parent is no longer the expected one,
+restores the two signal dispositions Python changed at start-up, and `exec`s the
+browser. The process keeps its pid and its session, so everything that addresses
+a browser by `killpg(proc.pid)` is unaffected. The wrapper writes nothing: its
+argv can carry a proxy's credentials.
+
+**The worker makes the call itself**, as the first statement of
+`nodriver_worker.main`. `fetch_html_via_nodriver` names the server's pid in the
+worker's environment (`KINDLY_NODRIVER_PARENT_PID`), and a worker started by
+hand, with no such variable or with something other than a pid in it, is left
+alone. The worker is included because the
+server is its only watchdog: the timeout that bounds a worker is enforced by its
+parent, and a worker whose server is gone answers to nobody. It also closes the
+chain: the server dies, the worker is killed, the worker's browser is killed.
+
+**Why the worker is not started through the wrapper too.**
+`_run_worker_command` documents that it executes the command it is handed
+exactly as given and builds none of its own, and `scrape-browser.md` holds it to
+that. The worker is our own Python and can make the call with no wrapper, no
+second interpreter start per fetch and no change to that contract.
+
+Two other processes are spawned and deliberately left out: the browser's
+`--version` probe (`_detect_chrome_version`) and the pipe probe
+(`_run_pipe_probe`). Both are short-lived and bounded by their own timeouts.
+
+The facts this rests on, from `PR_SET_PDEATHSIG(2const)` unless stated:
+
+- **The "parent" is the thread that created the process, not the process.** Both
+  spawns run on the event loop's thread, which is the main thread in the server
+  (`anyio.run`, `uvicorn.run`) and in the worker (`asyncio.run`), and asyncio
+  calls `subprocess.Popen` synchronously on that thread
+  (`_UnixSubprocessTransport._start`). The main thread ends when the process
+  does. **Do not move a launch into an executor thread**: the browser would be
+  killed when that thread ended. A caller that runs the whole server on a thread
+  of its own gets the same thing at the right moment: its browsers are killed
+  when that thread, and so the serving, ends.
+- **It survives `execve`, except into a set-user-ID, set-group-ID or
+  capability-bearing binary, and it is cleared when the process changes its
+  effective or filesystem uid or gid.** The browser binary is none of these and
+  does none of these. Chromium's setuid sandbox helper is executed for its
+  *child* processes, not for the browser process that holds the setting.
+- **The race.** If the parent died before `prctl` ran, no signal is ever sent.
+  The child is told the launching pid and exits when `getppid()` differs. The
+  check comes *after* the call: the other way round, a parent dying between the
+  two is missed by both.
+- **Killing only the browser process is enough.** Measured on Linux with Chrome
+  for Testing 147 and Google Chrome 147, with the sandbox on and with
+  `--no-sandbox`: `SIGKILL` to the browser process alone, and every one of its
+  10 to 16 processes was gone within half a second. The same held end to end:
+  the real server killed with `SIGKILL`, its pooled browser gone within half a
+  second.
+- **A launcher script is fine as long as it `exec`s the browser.** Google
+  Chrome's does (measured, above). Debian's `/usr/bin/chromium`, which the
+  published image runs, ends in `exec $LIBDIR/$APPNAME ...` (read in the
+  package source; not measured in the image).
+
+**Why a wrapper and not `preexec_fn`.** The `subprocess` documentation: "The
+*preexec_fn* parameter is NOT SAFE to use in the presence of threads in your
+application. The child process could deadlock before exec is called." The
+server always has other threads (the stdin reader above, for one). A deadlocked
+child there is a copy of the server that never becomes a browser, with the event
+loop blocked in `Popen` waiting for it. The wrapper runs no Python between
+`fork` and `exec` in the server. It costs one interpreter start per browser
+launch: measured 13 ms median, the same as a bare `python -S -c 0` on that
+machine, against a browser cold start of hundreds.
+
+**Why `python -P -S <path>`.** `-P` keeps `scrape/` off `sys.path`: a script's
+own directory goes first otherwise, and `scrape/types.py` would shadow the
+standard library's `types`. `-S` skips `site`, which the wrapper does not need
+and which doubles its start-up (25 ms against 13). Not `-I`, which would also
+ignore `PYTHONHOME`
+and so fail in an install that needs it, where the worker, started without that
+flag, works. By path and not with `-m`, because the pool launches from the
+server process, which may be running from a source tree the child cannot import.
+
+**Why `SIGKILL`.** The process that would have escalated from `SIGTERM` is the
+one that died.
+
+**Setting it is best effort; failing to must not cost the browser.** A sandbox
+that forbids `prctl`, or a Python built without `ctypes`, leaves the process
+unprotected, which is how every process ran before, and it still fetches pages.
+So the call's result is not checked and an exception from it is suppressed.
+`ctypes` is imported only on Linux and only at that call.
+
+**A missing executable still fails as before.** The wrapper would start even
+with nothing to `exec`, turning "no such file" into a browser that exited early
+with no name in the error. `_wrap_command` raises what the unwrapped spawn would
+have: `FileNotFoundError` for a path that does not exist, `PermissionError` for
+one that exists and is not executable. One case does read differently: a file
+that is executable but cannot be run (wrong architecture) now shows as "Chromium
+exited early", where the spawn used to raise.
+
+**An install with no file on disk launches unwrapped.** The wrapper is run by
+path, and a package imported from a zip has none. `_wrap_command` then returns
+the command as it is: unprotected, and working.
+
+#### Known limits
+
+- **macOS and Windows: a hard kill still leaves the browser running.** Neither
+  has a parent-death signal. The graceful half covers macOS by construction:
+  it uses nothing but POSIX signals. It has not been measured there, and CI has
+  no macOS lane. On Windows a stop request is `TerminateProcess`, which nothing
+  can catch.
+- **A browser whose launcher does not `exec` it directly, or passes through a
+  set-id or capability-bearing binary, is not protected against a hard kill.**
+  snap-packaged Chromium is the known case: `snap run` executes `snap-confine`,
+  which carries file capabilities (seen on Ubuntu 22.04) or the setuid bit, and
+  the kernel clears the setting there. Not measured end to end; it follows from
+  the rule above.
+- **A hard kill leaves the profile directory behind**, because the process that
+  would have removed it is gone.
+- **Over HTTP, a stop waits for uvicorn first, without limit.** uvicorn owns
+  `SIGINT` and `SIGTERM` while it serves and waits for open connections; a
+  client holding a stream open holds the stop. A second `SIGINT` forces uvicorn
+  out; `SIGTERM` has no such escape. That is how the HTTP transports already
+  behaved. If a supervisor then sends `SIGKILL`, the kernel half covers
+  Linux and nothing covers macOS. `timeout_graceful_shutdown` would bound it; it
+  is not set, because it changes HTTP shutdown for every user.
+- **A one-shot fetch in flight when the server is told to stop is not closed by
+  the handler.** On Linux the kernel kills that worker and its browser the
+  moment the server dies. On macOS the worker finishes its request and closes
+  its own browser, as before. On both, the profile directory the server made
+  for that fetch (`kindly-nodriver-*`) stays, because the `finally` that removes
+  it never runs.
+- **Narrow windows the handler cannot see**: a browser whose process exists but
+  is not yet recorded on its slot, and a signal that arrives after serving has
+  returned but before `atexit` has run. Linux is covered by the kernel in both.
+- **Under load the profile directory can survive a graceful stop.** It is
+  removed 0.2 s after the browser is told to close, with removal errors ignored,
+  while the browser's children may still be writing. No process is left.
+- **Browsers orphaned before this change are not cleaned up.** A sweep at
+  startup would have to tell an orphan from the browser of another server
+  running under the same user.
+
+#### Rejected
+
+- **A sweep of old orphans at startup, and turning the idle close on by
+  default.** Both treat the symptom, and the second changes latency for every
+  user (§1.6).
+- **A watchdog process holding a pipe from the parent**, killing the browser's
+  group when the pipe closes. Portable to macOS, at the price of one more
+  long-lived process per browser. Not chosen; it is the way to lift the macOS
+  limit if that is ever wanted.
+- **A registry of live workers for the handler to signal.** It would let a
+  graceful stop end a one-shot fetch in flight. On macOS it cannot reach that
+  worker's browser, which leads its own session and cannot be enumerated
+  without `/proc`, so killing the worker there would orphan the browser the
+  worker would otherwise have closed itself.
 
 ---
 

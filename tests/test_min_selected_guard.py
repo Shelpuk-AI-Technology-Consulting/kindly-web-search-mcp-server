@@ -56,9 +56,13 @@ DESIGN_SNIPPET_ANCHOR = "# tests/conftest.py"
 
 OPTION = "--min-selected"
 
-# A marker name no test carries and none ever will. Used to drive the selected
-# count to zero while the collected count stays positive.
-UNMATCHED_MARKER = "no_test_carries_this_marker"
+# A ``-m`` expression no test can satisfy. Used to drive the selected count to
+# zero while the collected count stays positive. A contradiction over a
+# registered marker, not an invented marker name: from pytest 9.2.0 an
+# unregistered name in ``-m`` is a usage error under ``strict_markers`` ("Unknown
+# marker(s) in '-m' expression", exit 4, raised before anything is deselected),
+# so an invented name no longer reaches the guard, or the plain exit 5, at all.
+UNMATCHED_EXPRESSION = "live and not live"
 
 # The module the child-process cases collect. One named module rather than the
 # whole of ``tests/``: the claim under test is about the option and the hook, and
@@ -541,7 +545,7 @@ def test_under_selection_exits_usage_error_with_the_count() -> None:
     the option was never added.
     """
     result = _run_in_repository(
-        "-q", "-m", UNMATCHED_MARKER, f"{OPTION}=1", str(CHILD_TARGET)
+        "-q", "-m", UNMATCHED_EXPRESSION, f"{OPTION}=1", str(CHILD_TARGET)
     )
 
     assert result.returncode == EXIT_USAGE_ERROR, (
@@ -583,7 +587,7 @@ def test_without_the_option_an_empty_selection_still_exits_five() -> None:
     what every invocation that omits the option must keep doing.
     """
     result = _run_in_repository(
-        "-q", "--collect-only", "-m", UNMATCHED_MARKER, str(CHILD_TARGET)
+        "-q", "--collect-only", "-m", UNMATCHED_EXPRESSION, str(CHILD_TARGET)
     )
 
     assert result.returncode == EXIT_NO_TESTS_COLLECTED, (
