@@ -171,20 +171,26 @@ def build_environment(env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> N
     -- a subclass of ``SearxngError`` -- before any request is sent, which would
     satisfy a base-class assertion with no exchange at all.
 
-    **Measured on Linux only.** This removes every variable, ``PATH`` and
-    ``SYSTEMROOT`` included, and this module is unmarked, so it will run in the
-    ``fast`` job on Windows too once that lane exists. Nothing here consults the
-    environment beyond the provider itself -- the transport is a double and opens
-    no socket -- but an empty environment is a documented source of Windows
-    surprises, so re-measure on the first Windows run rather than assuming.
+    **One variable survives, on Windows only: ``SYSTEMROOT``.** Measured there:
+    with the environment empty, ``ssl.SSLContext()`` raises ``ssl.SSLError:
+    [SSL] unknown error`` on an interpreter built with OpenSSL 3.5 (3.0 and 1.1.1
+    are unaffected), and with ``SYSTEMROOT`` alone it succeeds. ``httpx`` builds
+    that context whenever a client is created without a transport double, which
+    is what ``search_web`` does when a case hands it no client -- so two cases
+    that expect a configuration error failed on the TLS set-up instead. No
+    provider reads ``SYSTEMROOT``, so keeping it weakens nothing this helper is
+    for. Every other variable, ``PATH`` included, is still removed.
 
     Args:
         env: The variables the provider under test needs, and nothing else.
         monkeypatch: pytest's environment patcher, which restores every removed
             and added variable when the test ends.
     """
+    # os.environ upper-cases names on Windows, so this one spelling matches.
+    kept = {"SYSTEMROOT"} if os.name == "nt" else set()
     for name in list(os.environ):
-        monkeypatch.delenv(name, raising=False)
+        if name not in kept:
+            monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 
@@ -410,3 +416,26 @@ async def test_the_searxng_aggregate_chains_to_the_last_instance_error(
 
     # And the HTTP error underneath it, which is what carries the status.
     assert status_code_of(cause) == 403
+
+
+def test_the_rebuilt_environment_holds_only_the_case_and_what_the_platform_needs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Assert ``build_environment`` leaves the case's variables, plus Windows' one
+
+    The helper's whole claim is "exactly ``env``", so an unrelated ambient
+    variable must be gone. ``SYSTEMROOT`` on Windows is the one exception, and
+    it is asserted from both sides: kept there, removed everywhere else.
+
+    Args:
+        monkeypatch: pytest's environment patcher.
+    """
+    monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
+    monkeypatch.setenv("KINDLY_AMBIENT_VARIABLE", "must not survive")
+
+    build_environment({"SERPER_API_KEY": "test_key"}, monkeypatch)
+
+    expected = {"SERPER_API_KEY": "test_key"}
+    if os.name == "nt":
+        expected["SYSTEMROOT"] = r"C:\Windows"
+    assert dict(os.environ) == expected
