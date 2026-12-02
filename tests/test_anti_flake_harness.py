@@ -97,6 +97,26 @@ DEATH_TIMEOUT_SECONDS = 30.0
 #: not measuring scheduler noise, short enough to spend twice per run.
 PORT_WAIT_SECONDS = 1.0
 
+
+def _wait_for_death_or_deadline(child: CapturedChild, *, timeout: float) -> bool:
+    """Wait for the child's death, or where the probe cannot see it, the kill
+
+    ``wait_until_gone`` is exact on Linux and Windows. On darwin the killed
+    child stays unreaped -- a zombie -- until the ``with`` reaps it, and the
+    signal-0 probe reads a zombie as alive, so death is invisible to it. There
+    the wait rides the deadline watchdog's own flag, which ``fire_deadline``
+    sets under the reap lock immediately before the kill. Either observation is
+    synchronous with the kill, which is what the asserts after the call rely
+    on; a watchdog that never fired runs the bound out and returns ``False``.
+    """
+    if sys.platform.startswith("linux") or sys.platform == "win32":
+        return wait_until_gone(child.proc.pid, timeout=timeout)
+    deadline_at = time.monotonic() + timeout
+    while not child.deadline_fired and time.monotonic() < deadline_at:
+        time.sleep(0.05)
+    return child.deadline_fired
+
+
 #: Deadline for the two cases that must let one expire while they watch, and
 #: then wait it out again. Small for the same reason, and separate from
 #: :data:`SHORT_DEADLINE_SECONDS` so that lowering one to speed a case up cannot
@@ -677,7 +697,11 @@ def test_a_hanging_child_is_killed_at_its_deadline_with_its_whole_tree(
         if sys.platform.startswith("linux"):
             assert sorted(descendants_of(child.proc.pid)) == sorted(chain)
 
-        assert wait_until_gone(child.proc.pid, timeout=DEATH_TIMEOUT_SECONDS)
+        # Without `/proc` the gone-probe reads the not-yet-reaped zombie as
+        # alive (see `pid_is_alive`), so the root's death is asserted only
+        # where the probe can see it; the deadline assert carries the darwin
+        # lane, and the tree asserts below keep their own gates.
+        assert _wait_for_death_or_deadline(child, timeout=DEATH_TIMEOUT_SECONDS)
         assert child.deadline_fired
 
     if sys.platform.startswith("linux") or sys.platform == "win32":
@@ -758,7 +782,7 @@ def test_a_process_with_an_identical_command_line_survives_the_reap(
             chain = [
                 entry["pid"] for entry in json.loads(pid_file.read_text())["chain"]
             ]
-            assert wait_until_gone(child.proc.pid, timeout=DEATH_TIMEOUT_SECONDS)
+            assert _wait_for_death_or_deadline(child, timeout=DEATH_TIMEOUT_SECONDS)
 
         if sys.platform.startswith("linux") or sys.platform == "win32":
             for pid in chain:
@@ -1400,7 +1424,7 @@ def test_a_payload_from_a_child_killed_at_its_deadline_is_refused() -> None:
         readiness_timeout=SHORT_READINESS_SECONDS,
         deadline=SHORT_DEADLINE_SECONDS,
     ) as child:
-        assert wait_until_gone(child.proc.pid, timeout=DEATH_TIMEOUT_SECONDS)
+        assert _wait_for_death_or_deadline(child, timeout=DEATH_TIMEOUT_SECONDS)
         assert child.deadline_fired
 
     # The prefix is real -- so the refusal is protecting a caller from something

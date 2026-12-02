@@ -63,6 +63,19 @@ from tests.harness.anti_flake import kill_pid as _kill_pid
 from tests.harness.anti_flake import pid_is_alive as _pid_is_alive
 from tests.test_worker_child_fixture import FIXTURE_CHILD
 
+#: These cases need a descendant-tree lane darwin lacks: the POSIX walk reads
+#: ``/proc``, and ``_terminate_process_tree`` documents what happens without it
+#: -- the walk yields nothing, so the worker alone is killed (its docstring's
+#: "Known limits"). Windows carries its own ``taskkill /T`` path and Linux runs
+#: the walk, so only darwin skips.
+skip_on_darwin = pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="the POSIX descendant walk reads /proc, which darwin lacks -- "
+    "_terminate_process_tree documents the degradation to killing the "
+    "worker alone (its Known limits); windows has its own taskkill /T "
+    "lane and linux runs the walk.",
+)
+
 #: The markup the fixture child writes. Byte-identical to
 #: `tests/test_universal_html_loader.py`'s `WORKER_STDOUT`: that file asserts the
 #: loader hands this payload back when the runner is doubled, and this one
@@ -570,6 +583,7 @@ async def _worker_running(
 
 
 @pytest.mark.subsystem
+@skip_on_darwin
 async def test_a_cancelled_run_leaves_no_detached_descendant(tmp_path: Path) -> None:
     """Reap a descendant that put itself in its own session, on cancellation
 
@@ -605,6 +619,7 @@ async def test_a_cancelled_run_leaves_no_detached_descendant(tmp_path: Path) -> 
 
 
 @pytest.mark.subsystem
+@skip_on_darwin
 async def test_a_timed_out_run_leaves_no_detached_descendant(tmp_path: Path) -> None:
     """Reap the same descendant when the budget expires rather than the caller
 
@@ -633,6 +648,7 @@ async def test_a_timed_out_run_leaves_no_detached_descendant(tmp_path: Path) -> 
 
 
 @pytest.mark.subsystem
+@skip_on_darwin
 async def test_a_cancelled_run_reaps_a_descendant_in_the_callers_own_group(
     tmp_path: Path,
 ) -> None:
@@ -666,6 +682,7 @@ async def test_a_cancelled_run_reaps_a_descendant_in_the_callers_own_group(
 
 
 @pytest.mark.subsystem
+@skip_on_darwin
 async def test_a_cancelled_run_leaves_a_process_it_did_not_start_alone(
     tmp_path: Path,
 ) -> None:
