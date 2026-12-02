@@ -82,8 +82,9 @@ MARKER_ENV = "KINDLY_TEST_PARENT_DEATH_MARKER"
 
 linux_only = pytest.mark.skipif(
     sys.platform != "linux",
-    reason="PR_SET_PDEATHSIG is a Linux kernel feature; elsewhere a hard kill "
-    "still leaves the browser running (SYSTEM_DESIGN.md section 1.7, known limits).",
+    reason="PR_SET_PDEATHSIG is a Linux kernel feature; darwin is covered by its "
+    "own watcher (SYSTEM_DESIGN.md section 1.7; .system_design/steps/"
+    "no_orphaned_browsers_parent_death_darwin.md); windows keeps the gap.",
 )
 
 darwin_only = pytest.mark.skipif(

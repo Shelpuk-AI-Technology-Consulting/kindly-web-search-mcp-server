@@ -290,7 +290,7 @@ Three ways a launching process ends, and what closes its browser in each:
 |---|---|---|
 | returns normally (stdin closed, serving finished) | `atexit` runs `ChromiumPool.shutdown_sync`, as before | everywhere |
 | receives `SIGTERM`, `SIGHUP` or `SIGINT` | a signal handler runs `shutdown_sync`, then the process dies of that signal | POSIX |
-| is killed outright (`SIGKILL`, the OOM killer, a crash) | the kernel sends the browser `SIGKILL`, and the worker too | Linux |
+| is killed outright (`SIGKILL`, the OOM killer, a crash) | the kernel sends the browser `SIGKILL`, and the worker too — on macOS, a watcher does | Linux; macOS |
 
 #### Told to stop: `SIGTERM`, `SIGHUP`, `SIGINT`
 
@@ -384,7 +384,7 @@ default) and once with the sandbox on. For each of the three signals the server
 was dead of that signal in 0.22 s, none of the browser's 10 to 12 processes was
 left, and the profile directory was gone.
 
-#### Killed: the kernel closes the browser (Linux)
+#### Killed: the kernel closes the browser (Linux, macOS)
 
 Nothing in a process runs when it is killed with `SIGKILL`, so this half is the
 kernel's: `prctl(PR_SET_PDEATHSIG, SIGKILL)` asks for a signal when the parent
@@ -496,13 +496,17 @@ exited early", where the spawn used to raise.
 path, and a package imported from a zip has none. `_wrap_command` then returns
 the command as it is: unprotected, and working.
 
+**On macOS the kernel's job is done by a watcher.** macOS has no parent-death signal, so on darwin the wrapper — the same `python -P -S` script, run by path, stdlib-only — forks a watcher before it `exec`s the browser, and the process keeps its pid, its session and its process group, so `killpg(proc.pid)` and every pid-addressing caller are unaffected. The watcher registers `EVFILT_PROC`/`NOTE_EXIT` filters on two pids of one kqueue: the launcher's, whose death pulls the trigger, and the browser's own, whose exit by any path — a graceful close, a finished fetch, a crash — ends the watcher, so no later launcher death finds it ready to fire at a dead-and-maybe-reused group. It arms before it checks anything, because kqueue reports nothing for a death that happened before it; it probes each pid once after arming, the counterpart of the parent check after `prctl`, which is what catches a death inside the arming window that no event will ever report; and from then on it trusts the event, never re-checking the launcher's pid, where a reused pid would succeed and suppress a warranted kill. The kill is `SIGKILL` to the browser's process group: the finding above, that killing the browser process alone suffices, was measured on Linux and is not relied on here — the group reaches the helpers whatever their own exit behaviour.
+
+Where the kernel refuses the filter, the watcher degrades to probing `os.kill(pid, 0)` every 50 ms — the protection stays, only the wake-up latency grows — and that fallback is also what frees the watcher from the macOS version: no release check is made against OS versions. The fork runs in the wrapper, a fresh single-threaded interpreter, and nowhere else, which is the same discipline that rejected `preexec_fn` above.
+
+The worker is tied to the server the same way, without a wrapper: with `KINDLY_NODRIVER_PARENT_PID` set, `nodriver_worker.main` spawns one watcher subprocess — a fresh interpreter, not a fork of its threaded self — watching the server's pid and killing the worker's pid alone, never a group, because the worker shares the server's process group; the browser's watcher, seeing the worker die, closes the browser. Server → worker → browser, as on Linux, each hop aimed at exactly one pid.
+
+Measured on Darwin 25: killing a launcher with `SIGKILL` reaped the browser in 8–15 ms in the live-probe cases, the kernel-event cases stable at the same outcome (`tests/test_parent_death.py` holds the repeatable cases); the server → worker → browser chain case completes in 0.48–0.51 s of wall — spawn-heavy test-harness time, not the reap metric. The reap metric itself, measured end to end with real Chrome and the real pool against the real `server.main`, in both sandbox modes, three runs each: 0.0703–0.0769 s from `SIGKILL` to the last browser process gone — worst case inside the 0.5 s bound by ~6.5×. Two limits are stated rather than claimed away: the arming window between a spawn and its watcher's registration is bounded by the probes, not closed; and the guard leaves a check-then-act residual — the protected process exiting between the guard's observation and the `killpg`, with the group id reused inside that window — which is wider than Linux's, where the kernel delivers the signal to the process itself. As on Linux, a hard kill still leaves the profile directory behind. The full design, its alternatives and its measurements are in `.system_design/steps/no_orphaned_browsers_parent_death_darwin.md`.
+
 #### Known limits
 
-- **macOS and Windows: a hard kill still leaves the browser running.** Neither
-  has a parent-death signal. The graceful half covers macOS by construction:
-  it uses nothing but POSIX signals. It has not been measured there, and CI has
-  no macOS lane. On Windows a stop request is `TerminateProcess`, which nothing
-  can catch.
+- **Windows: a hard kill still leaves the browser running.** A stop request there is `TerminateProcess`, which nothing can catch. macOS's half of this limit is gone: the graceful half covers it by construction, and the kernel-mechanism gap is closed there by the watcher (see the darwin step document).
 - **A browser whose launcher does not `exec` it directly, or passes through a
   set-id or capability-bearing binary, is not protected against a hard kill.**
   snap-packaged Chromium is the known case: `snap run` executes `snap-confine`,
@@ -515,15 +519,8 @@ the command as it is: unprotected, and working.
   `SIGINT` and `SIGTERM` while it serves and waits for open connections; a
   client holding a stream open holds the stop. A second `SIGINT` forces uvicorn
   out; `SIGTERM` has no such escape. That is how the HTTP transports already
-  behaved. If a supervisor then sends `SIGKILL`, the kernel half covers
-  Linux and nothing covers macOS. `timeout_graceful_shutdown` would bound it; it
-  is not set, because it changes HTTP shutdown for every user.
-- **A one-shot fetch in flight when the server is told to stop is not closed by
-  the handler.** On Linux the kernel kills that worker and its browser the
-  moment the server dies. On macOS the worker finishes its request and closes
-  its own browser, as before. On both, the profile directory the server made
-  for that fetch (`kindly-nodriver-*`) stays, because the `finally` that removes
-  it never runs.
+  behaved. If a supervisor then sends `SIGKILL`, the kernel half covers Linux and the watcher covers macOS. `timeout_graceful_shutdown` would bound it; it is not set, because it changes HTTP shutdown for every user.
+- **A one-shot fetch in flight when the server is told to stop is not closed by the handler.** On Linux the kernel kills that worker and its browser the moment the server dies. On macOS the watcher chain does the same: the worker's own watcher kills the worker at the server's death, and the browser's watcher, seeing the worker die, closes the browser. On both, the profile directory the server made for that fetch (`kindly-nodriver-*`) stays, because the `finally` that removes it never runs.
 - **Narrow windows the handler cannot see**: a browser whose process exists but
   is not yet recorded on its slot, and a signal that arrives after serving has
   returned but before `atexit` has run. Linux is covered by the kernel in both.
@@ -539,15 +536,8 @@ the command as it is: unprotected, and working.
 - **A sweep of old orphans at startup, and turning the idle close on by
   default.** Both treat the symptom, and the second changes latency for every
   user (§1.6).
-- **A watchdog process holding a pipe from the parent**, killing the browser's
-  group when the pipe closes. Portable to macOS, at the price of one more
-  long-lived process per browser. Not chosen; it is the way to lift the macOS
-  limit if that is ever wanted.
-- **A registry of live workers for the handler to signal.** It would let a
-  graceful stop end a one-shot fetch in flight. On macOS it cannot reach that
-  worker's browser, which leads its own session and cannot be enumerated
-  without `/proc`, so killing the worker there would orphan the browser the
-  worker would otherwise have closed itself.
+- **A watchdog process holding a pipe from the parent**, killing the browser's group when the pipe closes. Portable to macOS, at the price of one more long-lived process per browser. Not chosen; it is the way to lift the macOS limit if that is ever wanted. The macOS limit has since been lifted without it, by a kqueue watcher (see `.system_design/steps/no_orphaned_browsers_parent_death_darwin.md`).
+- **A registry of live workers for the handler to signal.** It would let a graceful stop end a one-shot fetch in flight. On macOS it cannot reach that worker's browser, which leads its own session and cannot be enumerated without `/proc`, so killing the worker there would orphan the browser the worker would otherwise have closed itself. On darwin the browser-watcher chain has since removed that orphan (see `.system_design/steps/no_orphaned_browsers_parent_death_darwin.md`).
 
 ---
 
