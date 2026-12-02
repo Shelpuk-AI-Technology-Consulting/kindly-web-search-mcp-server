@@ -89,7 +89,18 @@ To enable the workflow on this repository:
 
 1. Grant this repository access to the three settings above (organisation
    settings → Secrets and variables → Actions → each item → repository access).
-2. Nothing to do for runners — the workflows use GitHub-hosted labels
+2. **Store `KITTY_CREDENTIALS_JSON` and `KITTY_EGRESS_JSON` a second time, as
+   Dependabot secrets** (repository settings → Secrets and variables →
+   Dependabot), with the same values. A run that Dependabot starts sees only
+   Dependabot secrets, never Actions secrets, and re-running it by hand does not
+   change that. Without these copies every Dependabot pull request fails the
+   review with *"Kitty is not available"*. `KITTY_PROFILES_JSON` is a variable,
+   and variables do reach Dependabot runs. ⚠️ **Rotate both copies together**:
+   a stale Dependabot copy breaks only Dependabot reviews, so nothing else
+   shows it. The workflow's `allowed_bots: "dependabot[bot]"` is the other half
+   of this; without it the action refuses the bot even when both secrets are
+   present.
+3. Nothing to do for runners — the workflows use GitHub-hosted labels
    (`ubuntu-latest` for the review and for `ci-required`, `ubuntu-slim` for the
    two review-system jobs, and `ubuntu-latest` + `windows-latest` for the broad
    test job), so no runner group has to be granted.
@@ -162,7 +173,7 @@ step 2 above.
 ## Changing the review system
 
 `.github/workflows/ci.yml` runs `tests/test_review_scripts.py` on every pull
-request — 586 tests over the selector, the classifier, the notices, the redactor,
+request — 587 tests over the selector, the classifier, the notices, the redactor,
 the schema and the workflow's own wiring, plus the workflow parser, the
 runner-ceiling table, the `ci-required` aggregation, and the image-publishing
 workflow's pairings with `README.md` and the `Dockerfile`. Run them locally the
