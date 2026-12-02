@@ -16,6 +16,14 @@ only: ``PR_SET_PDEATHSIG`` exists nowhere else, which is the documented limit.
 **What is built and what is called first is asserted hermetically**, on every
 platform it can be, because those are decisions and need no process.
 
+**The darwin cases mirror the Linux ones for the watcher branch.** On macOS a
+command is wrapped as on Linux and the wrapper's exec path resets
+``SIGPIPE``/``SIGXFSZ`` the same way, and the kernel mechanism underneath is
+grounded directly: ``EVFILT_PROC``/``NOTE_EXIT`` is accepted for a pid this
+process does not own as a child, which is what the watcher arms on. They are
+marked ``darwin_only`` and skip on every other platform, as the Linux cases
+do.
+
 The stand-in browser is ``sleep``. It is not Python, so finding it under the
 launched pid shows the wrapper really did ``exec`` and is not still the thing
 running.
@@ -27,6 +35,7 @@ import asyncio
 import ctypes
 import json
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -70,6 +79,13 @@ linux_only = pytest.mark.skipif(
     sys.platform != "linux",
     reason="PR_SET_PDEATHSIG is a Linux kernel feature; elsewhere a hard kill "
     "still leaves the browser running (SYSTEM_DESIGN.md section 1.7, known limits).",
+)
+
+darwin_only = pytest.mark.skipif(
+    sys.platform != "darwin",
+    reason="kqueue EVFILT_PROC is a darwin-only kernel feature; the watcher "
+    "branch under test exists nowhere else "
+    "(no_orphaned_browsers_parent_death_darwin.md).",
 )
 
 posix_only = pytest.mark.skipif(
@@ -326,11 +342,13 @@ def test_the_wrapper_does_not_run_the_command_for_a_parent_that_is_gone(
 def test_off_linux_a_command_is_spawned_exactly_as_before(
     monkeypatch: pytest.MonkeyPatch, platform: str
 ) -> None:
-    """Return the command untouched where there is no parent-death signal
+    """Wrap on darwin as Linux is wrapped, and leave win32 untouched
 
-    The limitation is documented; what must not happen is a platform that gains
-    nothing paying for an extra interpreter per browser, or failing on a flag
-    it was never tested with.
+    Darwin gains the watcher, so its command goes through the wrapper exactly
+    as Linux's does: the wrapper prepends itself and this process's pid, and
+    the argv rides after them. Win32 has no parent-death mechanism; what must
+    not happen there is a platform that gains nothing paying for an extra
+    interpreter per browser, or failing on a flag it was never tested with.
 
     Args:
         monkeypatch: pytest's patcher.
@@ -339,7 +357,26 @@ def test_off_linux_a_command_is_spawned_exactly_as_before(
     monkeypatch.setattr(sys, "platform", platform)
     command = ["/opt/chrome", "--headless=new"]
 
-    assert parent_death._wrap_command(command) == ["/opt/chrome", "--headless=new"]
+    if platform == "win32":
+        assert parent_death._wrap_command(command) == [
+            "/opt/chrome",
+            "--headless=new",
+        ]
+    else:
+        monkeypatch.setattr(shutil, "which", lambda name: name)
+
+        wrapped = parent_death._wrap_command(command)
+
+        assert wrapped == [
+            sys.executable,
+            "-P",
+            "-S",
+            parent_death.__file__,
+            str(os.getpid()),
+            "/opt/chrome",
+            "--headless=new",
+        ]
+        assert Path(parent_death.__file__).is_absolute()
 
 
 def test_on_linux_a_command_is_spawned_through_the_wrapper(
@@ -519,6 +556,95 @@ def test_the_wrapper_asks_for_sigkill_checks_its_parent_then_becomes_the_command
         ("signal", signal.SIGXFSZ, signal.SIG_DFL),
         ("execvp", "/opt/chrome", ["/opt/chrome", "--headless=new"]),
     ]
+
+
+@darwin_only
+def test_on_darwin_the_wrapper_resets_the_ignored_signals_then_becomes_the_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Put SIGPIPE and SIGXFSZ back to their default action, then hand over
+
+    Python ignores both at start-up on macOS too, and an ignored signal stays
+    ignored across ``exec``: left alone, every browser on darwin would run with
+    dispositions a direct spawn never gave it. The darwin exec path extends the
+    resets the Linux wrapper performs, and the order is the claim: both resets
+    happen before the command takes over -- there is no after an ``exec``.
+
+    Args:
+        monkeypatch: pytest's patcher.
+    """
+    calls: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(sys, "platform", "darwin")
+    # Doubles, not assertions: the liveness check the wrapper makes before it
+    # forks must find the expected parent alive here, and the fork is doubled
+    # so the case stays hermetic -- a nonzero pid takes the parent's path.
+    monkeypatch.setattr(os, "getppid", lambda: 4242)
+    monkeypatch.setattr(os, "kill", lambda pid, signum: None)
+    monkeypatch.setattr(os, "fork", lambda: 424242)
+    monkeypatch.setattr(os, "waitpid", lambda pid, options: (424242, 0))
+    monkeypatch.setattr(
+        signal,
+        "signal",
+        lambda signum, action: calls.append(("signal", signum, action)),
+    )
+    monkeypatch.setattr(
+        os, "execvp", lambda file, argv: calls.append(("execvp", file, argv))
+    )
+
+    parent_death._main(["4242", "/opt/chrome", "--headless=new"])
+
+    assert ("signal", signal.SIGPIPE, signal.SIG_DFL) in calls
+    assert ("signal", signal.SIGXFSZ, signal.SIG_DFL) in calls
+    assert calls[-1] == ("execvp", "/opt/chrome", ["/opt/chrome", "--headless=new"])
+
+
+@darwin_only
+@pytest.mark.subsystem
+def test_note_exit_is_accepted_for_a_process_that_is_not_a_child() -> None:
+    """Arm NOTE_EXIT on a pid this process does not own as a child
+
+    The darwin watcher arms ``EVFILT_PROC``/``NOTE_EXIT`` on the pid of the
+    process that launched it, which is an ancestor or an uncle and never its
+    child. If the kernel refused the filter there, every browser would fall
+    back to polling and only the wake-up latency would say so, so the
+    registration itself is the claim: the call returning is the same success
+    the watcher's arming step tests for, and a refusal raises exactly where
+    the poll fallback begins. The stand-in is orphaned on purpose -- an
+    ``sh`` starts it and exits, leaving it launchd's child -- because a pid
+    this process spawned is not the pid the filter has to work for. What the
+    event does when the process dies is the real-process cases' business.
+
+    This grounds the kernel mechanism and runs nothing from the module under
+    test.
+    """
+    sh = shutil.which("sh")
+    assert sh is not None, "this case needs an `sh` executable"
+
+    # A non-interactive shell signals no background job on exit, so the
+    # stand-in outlives it and is reparented before the filter is armed. The
+    # redirects are what let this run return: without them the backgrounded
+    # stand-in inherits the captured pipes and holds them open past the timeout.
+    orphaned = subprocess.run(
+        [sh, "-c", f"{_stand_in()} {STAND_IN_SECONDS} >/dev/null 2>&1 & echo $!"],
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=REAP_TIMEOUT_SECONDS,
+    )
+    pid = int(orphaned.stdout.strip())
+    assert pid_is_alive(pid), "the stand-in died before the filter could be armed."
+
+    kqueue = select.kqueue()
+    try:
+        change = select.kevent(
+            pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT
+        )
+        kqueue.control([change], 0, 0)
+    finally:
+        kqueue.close()
+        kill_pid(pid)
+
+    assert wait_until_gone(pid), "the orphaned stand-in survived its kill."
 
 
 @linux_only
