@@ -29,7 +29,8 @@ from typing import TextIO
 from ..utils.diagnostics import apply_line_limit, encode_frame, redact_url_credentials
 
 # The second package import, free for the same reason: stdlib-only.
-from .parent_death import _die_with_parent_from_env, _wrap_command
+from . import parent_death
+from .parent_death import PARENT_PID_ENV, _die_with_parent_from_env, _wrap_command
 
 
 class _NullTextIO(io.TextIOBase):
@@ -1276,9 +1277,87 @@ async def _main_async(args: argparse.Namespace) -> int:
     return 0
 
 
+_PARENT_WATCHER: subprocess.Popen[bytes] | None = None
+
+
+def _spawn_parent_watcher() -> None:
+    """Stand up the watcher that kills this worker when its server dies, on darwin
+
+    Linux ties the worker to its server in the kernel, by the
+    ``prctl(PR_SET_PDEATHSIG)`` that :func:`_die_with_parent_from_env` asks
+    for. macOS sends a worker no parent-death signal, and this worker is a
+    threaded process that must not ``fork`` (see ``parent_death.py``'s
+    docstring), so it starts a fresh ``python -P -S`` running the spawned form
+    of ``parent_death.py``'s watcher instead: watching the server's pid, and
+    killing this worker's pid **alone** when that death comes. The worker
+    leads no process group of its own -- it shares its server's -- so a group
+    kill here would take every sibling sharing that group with it; the
+    browser's own wrapper watcher sees the worker die next and closes the
+    browser, which is what completes the chain. The watcher also watches the
+    worker it protects, so it exits by itself when the worker exits by any
+    path, which is why the terminate in :func:`_stop_parent_watcher` is
+    belt-and-braces and idempotent.
+
+    Best effort, like the Linux tie: a watcher that cannot be spawned leaves
+    the worker running unprotected, which is how every worker ran before,
+    instead of not running. Where ``parent_death.py`` is not a file on disk
+    (a zipped install) no watcher is spawned at all, by the same rule
+    ``_wrap_command`` returns the command unwrapped under: the spawn would
+    start an interpreter that cannot open its script, which dies at once and
+    silently -- a watcher that "was spawned" and protects nothing. Nothing is
+    printed, by the worker or by the watcher: the watcher's streams are
+    discarded.
+    """
+    global _PARENT_WATCHER
+    if sys.platform != "darwin" or not os.path.isfile(parent_death.__file__):
+        return
+    parent_pid = os.environ.get(PARENT_PID_ENV, "")
+    if not parent_pid.isdigit():
+        return
+    worker_pid = str(os.getpid())
+    with contextlib.suppress(Exception):
+        _PARENT_WATCHER = subprocess.Popen(
+            [
+                sys.executable,
+                "-P",
+                "-S",
+                parent_death.__file__,
+                "--watch",
+                parent_pid,
+                "--guard",
+                worker_pid,
+                "--kill",
+                worker_pid,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def _stop_parent_watcher() -> None:
+    """Terminate the watcher a normal exit leaves behind, if there is one
+
+    The watcher exits by itself on seeing this worker die -- that is its
+    ``--guard`` filter, which watches the worker's pid -- so this is
+    belt-and-braces, and it tolerates a watcher that has already gone:
+    ``Popen.terminate`` on a process that has exited or been reaped signals
+    nothing. The kill paths are idempotent on both sides.
+    """
+    if _PARENT_WATCHER is None:
+        return
+    with contextlib.suppress(Exception):
+        _PARENT_WATCHER.terminate()
+
+
 def main() -> int:
     # First, before anything can hang: a worker whose server died answers to nobody.
     _die_with_parent_from_env()
+    # Then, also before anything can hang: on darwin the kernel sends no
+    # parent-death signal, so the worker stands up the watcher that will kill
+    # it when its server dies. (`_spawn_parent_watcher` is a no-op where the
+    # platform gate or the absent server pid takes it out.)
+    _spawn_parent_watcher()
 
     parser = argparse.ArgumentParser(description="Fetch rendered HTML via headless nodriver.")
     parser.add_argument("--url", required=True)
@@ -1304,6 +1383,10 @@ def main() -> int:
         # still emit *some* error detail to the parent process.
         _safe_write_text(original_stderr, f"{type(exc).__name__}: {exc}")
         return 1
+    finally:
+        # Belt-and-braces: the watcher exits on seeing this worker die, whatever
+        # the path, so a normal exit only has to be sure of it.
+        _stop_parent_watcher()
 
 
 if __name__ == "__main__":

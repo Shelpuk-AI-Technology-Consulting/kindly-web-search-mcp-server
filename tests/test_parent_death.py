@@ -20,7 +20,10 @@ platform it can be, because those are decisions and need no process.
 command is wrapped as on Linux and the wrapper's exec path resets
 ``SIGPIPE``/``SIGXFSZ`` the same way, and the kernel mechanism underneath is
 grounded directly: ``EVFILT_PROC``/``NOTE_EXIT`` is accepted for a pid this
-process does not own as a child, which is what the watcher arms on. They are
+process does not own as a child, which is what the watcher arms on. The
+worker chain runs there too: macOS has no parent-death signal for the worker
+to ask for, so the chain case goes through the real worker ``main``, which
+stands up the watcher that makes server → worker → browser hold. They are
 marked ``darwin_only`` and skip on every other platform, as the Linux cases
 do.
 
@@ -58,6 +61,7 @@ from tests.harness.anti_flake import (
     kill_pid,
     pid_is_alive,
     spawned_child,
+    wait_for_exec,
     wait_until_gone,
 )
 
@@ -258,6 +262,59 @@ def test_killing_the_server_takes_its_worker_and_the_workers_browser_with_it(
             assert wait_until_gone(pids["browser_pid"]), (
                 f"the browser stand-in {pids['browser_pid']} outlived the "
                 "worker that launched it."
+            )
+            survivors.remove(pids["browser_pid"])
+        finally:
+            _kill_survivors(survivors)
+
+
+@darwin_only
+@pytest.mark.subsystem
+def test_killing_the_server_takes_its_worker_and_the_workers_browser_with_it_on_darwin(
+    tmp_path: Path,
+) -> None:
+    """Kill the server with SIGKILL and find the worker and its browser gone, on darwin
+
+    The Linux chain case's darwin counterpart. macOS sends a worker no
+    parent-death signal, so the link that kills the worker is the watcher the
+    real ``main`` stands up when ``KINDLY_NODRIVER_PARENT_PID`` names the
+    server, and the link that kills the browser is the wrapper's forked
+    watcher, which sees the worker die next. The worker is killed at its pid
+    alone: it leads no group of its own, so a group kill there would reach
+    every sibling sharing its server's group.
+
+    Args:
+        tmp_path: Per-test directory for the worker's pid file.
+    """
+    pid_file = tmp_path / "pids.json"
+    argv = [
+        sys.executable,
+        LAUNCHER,
+        "server",
+        str(pid_file),
+        _stand_in(),
+        STAND_IN_SECONDS,
+    ]
+    with spawned_child(argv, readiness_marker=b"READY", env=_child_env()) as child:
+        pids = _read_pid_file(pid_file)
+        survivors = [pids["browser_pid"], pids["worker_pid"]]
+        try:
+            # Darwin's `ps -o comm=` names the program as it was exec'd, the
+            # full path the wrapper handed `execvp`, so the expectation is a
+            # predicate here where the Linux `/proc` read waits for the bare
+            # name.
+            wait_for_exec(pids["browser_pid"], lambda comm: comm.endswith("sleep"))
+
+            kill_pid(child.proc.pid)
+
+            assert wait_until_gone(pids["worker_pid"]), (
+                f"the worker {pids['worker_pid']} outlived its server: on "
+                "darwin its watcher did not fire."
+            )
+            survivors.remove(pids["worker_pid"])
+            assert wait_until_gone(pids["browser_pid"]), (
+                f"the browser stand-in {pids['browser_pid']} outlived the "
+                "worker that launched it: its watcher did not fire."
             )
             survivors.remove(pids["browser_pid"])
         finally:
@@ -702,6 +759,31 @@ def test_off_linux_nothing_is_asked_of_the_kernel(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(os, "getppid", lambda: 1)
 
     parent_death._die_with_parent(4242)
+
+
+def test_the_worker_spawns_no_watcher_where_the_script_is_not_a_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skip the watcher spawn where ``parent_death.py`` is not a file on disk
+
+    The browser's wrapper refuses to wrap such an install -- the zipped-install
+    rule of ``_wrap_command`` -- and the worker's spawned watcher honours the
+    same rule: in a zipped install the spawn would start an interpreter that
+    cannot open its script, which dies at once and silently, leaving a
+    watcher that "was spawned" and protects nothing, failing differently from
+    the wrapper's explicit unwrapped return.
+
+    Args:
+        monkeypatch: pytest's patcher.
+    """
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(parent_death, "__file__", "/app.pyz/scrape/parent_death.py")
+    monkeypatch.setattr(nodriver_worker, "_PARENT_WATCHER", None)
+    monkeypatch.setenv(parent_death.PARENT_PID_ENV, str(os.getpid()))
+
+    nodriver_worker._spawn_parent_watcher()
+
+    assert nodriver_worker._PARENT_WATCHER is None
 
 
 def test_the_worker_ties_itself_to_the_parent_named_in_its_environment(
