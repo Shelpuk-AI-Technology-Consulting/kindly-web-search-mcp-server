@@ -76,13 +76,14 @@ somebody argued.
 ## Setting it up
 
 The reviewer is configured entirely by **organisation** Actions secrets and
-variables, shared with the repository this system came from. Nothing is
-repository-local.
+variables, shared with the repository this system came from. The one
+repository-local part is the Dependabot copy of the two secrets (step 2 below),
+because GitHub offers Dependabot secrets per repository.
 
 | Setting | Kind | What it is |
 |---|---|---|
-| `KITTY_CREDENTIALS_JSON` | org secret | the Kitty Bridge credential store |
-| `KITTY_EGRESS_JSON` | org secret | the egress gateway, as kitty's own `egress.json`, in its versioned envelope |
+| `KITTY_CREDENTIALS_JSON` | org secret + repository Dependabot secret | the Kitty Bridge credential store |
+| `KITTY_EGRESS_JSON` | org secret + repository Dependabot secret | the egress gateway, as kitty's own `egress.json`, in its versioned envelope |
 | `KITTY_PROFILES_JSON` | org variable | the kitty profile(s): endpoint and model |
 
 To enable the workflow on this repository:
@@ -150,7 +151,10 @@ a per-attempt table. The two outcomes mean different things:
   re-run. The job already retried once by itself.
 - **`fatal`** — the workflow or its settings. The diagnostic names which. The
   most common causes are one of the three `KITTY_*` settings missing or not valid
-  JSON, and an egress document that parses but disables the gateway.
+  JSON, and an egress document that parses but disables the gateway. **On a
+  Dependabot pull request, a `fatal` naming `KITTY_CREDENTIALS_JSON` or
+  `KITTY_EGRESS_JSON` almost always means the Dependabot copy** (setup step 2),
+  even though the diagnostic and the notice name only the Actions secret.
 - **`cancelled`** — the run did not finish. Either it hit the job cap, or a newer
   commit superseded it (the workflow cancels an in-flight review on a new push).
   Nothing is wrong with the change and nothing is wrong with the workflow: if a
