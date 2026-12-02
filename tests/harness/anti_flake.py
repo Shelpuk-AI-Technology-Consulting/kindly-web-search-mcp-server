@@ -97,9 +97,7 @@ def poll_slice_seconds() -> float:
     Returns:
         Seconds to wait between liveness probes.
     """
-    return (
-        WINDOWS_POLL_SLICE_SECONDS if sys.platform == "win32" else POLL_SLICE_SECONDS
-    )
+    return WINDOWS_POLL_SLICE_SECONDS if sys.platform == "win32" else POLL_SLICE_SECONDS
 
 
 def kill_pid(pid: int, *, timeout: float = REAP_TIMEOUT_SECONDS) -> None:
@@ -201,6 +199,70 @@ def wait_until_gone(pid: int, *, timeout: float = REAP_TIMEOUT_SECONDS) -> bool:
         if time.monotonic() >= deadline:
             return False
         time.sleep(slice_seconds)
+
+
+def wait_for_exec(
+    pid: int,
+    expected: str | Callable[[str], bool],
+    *,
+    timeout: float = READINESS_TIMEOUT_SECONDS,
+) -> str:
+    """Wait, under a bound, for a pid to become the program it was launched as.
+
+    The darwin counterpart of the Linux exec-wait in ``tests/test_parent_death.py``:
+    macOS has no ``/proc``, so there is no ``/proc/<pid>/comm`` to read and
+    ``ps -o comm= -p <pid>`` is polled under the same deadline instead. Darwin's
+    ``comm`` reports the program as it was exec'd -- ``sleep`` for a bare name,
+    ``/bin/sleep`` for a path -- which is why the expectation may be the comm
+    itself, a prefix of it, or a predicate over it.
+
+    A ``ps`` that fails -- a pid already gone answers non-zero with nothing on
+    stdout -- is read as an empty comm, the same empty string the Linux reader
+    returns for a process it can no longer see. Nothing is raised for it and
+    nothing is guessed: the poll simply never matches, so the deadline fires
+    with the same honest failure the Linux path produces, naming what was last
+    seen.
+
+    The ``ps`` subprocess this module elsewhere refuses is refused for the
+    *descendant walk*, whose parsed output aims kills; a comm read aims nothing,
+    and the worst a misread can do is fail this deadline with what it saw.
+
+    Args:
+        pid: The launched process.
+        expected: The comm to wait for. A string matches a comm that equals it
+            or starts with it; a callable is handed the comm and answers for
+            itself.
+        timeout: Seconds to wait before giving up. The same ceiling the Linux
+            read waits under, by default.
+
+    Returns:
+        The comm that matched.
+
+    Raises:
+        AssertionError: If the deadline passes with no matching comm. The
+            message names the pid, the expectation, and the comm last seen --
+            for a pid already gone, an empty string.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        completed = subprocess.run(
+            ["ps", "-o", "comm=", "-p", str(pid)],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+        comm = completed.stdout.strip() if completed.returncode == 0 else ""
+        matched = (
+            expected(comm)
+            if callable(expected)
+            else comm == expected or comm.startswith(expected)
+        )
+        if comm and matched:
+            return comm
+        assert time.monotonic() < deadline, (
+            f"pid {pid} never became {expected!r}; it is {comm!r}."
+        )
+        time.sleep(POLL_SLICE_SECONDS)
 
 
 def parse_parent_pid(stat_text: str) -> int | None:
@@ -526,8 +588,7 @@ def wait_for_accepting_port(
             pass
         if time.monotonic() >= deadline:
             raise AssertionError(
-                f"nothing accepted a connection on {host}:{port} within "
-                f"{timeout}s"
+                f"nothing accepted a connection on {host}:{port} within {timeout}s"
             )
         time.sleep(POLL_SLICE_SECONDS)
 

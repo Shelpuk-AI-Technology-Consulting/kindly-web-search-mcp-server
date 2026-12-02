@@ -72,6 +72,12 @@ linux_only = pytest.mark.skipif(
     "still leaves the browser running (SYSTEM_DESIGN.md section 1.7, known limits).",
 )
 
+posix_only = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the wrapper exists on POSIX only; windows spawns the command "
+    "unchanged (AC8.2), so it has no parent check to refuse with.",
+)
+
 
 def _child_env() -> dict[str, str]:
     """Build an environment in which a child can import the package
@@ -276,7 +282,7 @@ def test_a_launched_browser_is_the_program_asked_for_in_its_own_group() -> None:
         assert pid_is_alive(browser_pid)
 
 
-@linux_only
+@posix_only
 @pytest.mark.subsystem
 def test_the_wrapper_does_not_run_the_command_for_a_parent_that_is_gone(
     tmp_path: Path,
@@ -367,7 +373,9 @@ def test_on_linux_a_command_is_spawned_through_the_wrapper(
     assert Path(parent_death.__file__).is_absolute()
 
 
-def test_on_linux_a_missing_executable_still_fails_at_the_spawn(
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_a_missing_executable_still_fails_at_the_spawn(
+    platform: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Raise ``FileNotFoundError`` naming the executable, as a direct spawn does
@@ -375,11 +383,13 @@ def test_on_linux_a_missing_executable_still_fails_at_the_spawn(
     The wrapper is a Python interpreter and always starts. Without this check a
     mistyped ``KINDLY_BROWSER_EXECUTABLE_PATH`` would stop being "no such file"
     and become a browser that exited early, with the path nowhere in the error.
+    The raise lives in code both wrapper platforms share, so both are run.
 
     Args:
+        platform: The wrapper platform the raise path is checked on.
         monkeypatch: pytest's patcher.
     """
-    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys, "platform", platform)
 
     with pytest.raises(FileNotFoundError) as raised:
         parent_death._wrap_command(["/no/such/chrome", "--headless=new"])
@@ -387,19 +397,24 @@ def test_on_linux_a_missing_executable_still_fails_at_the_spawn(
     assert raised.value.filename == "/no/such/chrome"
 
 
-def test_on_linux_an_executable_that_cannot_be_run_still_fails_at_the_spawn(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_an_executable_that_cannot_be_run_still_fails_at_the_spawn(
+    platform: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Raise ``PermissionError`` for a path that exists and is not executable
 
     A directory is used because it is unrunnable on every platform, whatever
-    the file system makes of permission bits.
+    the file system makes of permission bits. The raise lives in code both
+    wrapper platforms share, so both are run.
 
     Args:
+        platform: The wrapper platform the raise path is checked on.
         monkeypatch: pytest's patcher.
         tmp_path: Per-test directory standing in for the unrunnable path.
     """
-    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys, "platform", platform)
 
     with pytest.raises(PermissionError) as raised:
         parent_death._wrap_command([str(tmp_path), "--headless=new"])
