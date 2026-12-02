@@ -1300,16 +1300,11 @@ def _spawn_parent_watcher() -> None:
 
     Best effort, like the Linux tie: a watcher that cannot be spawned leaves
     the worker running unprotected, which is how every worker ran before,
-    instead of not running. Where ``parent_death.py`` is not a file on disk
-    (a zipped install) no watcher is spawned at all, by the same rule
-    ``_wrap_command`` returns the command unwrapped under: the spawn would
-    start an interpreter that cannot open its script, which dies at once and
-    silently -- a watcher that "was spawned" and protects nothing. Nothing is
-    printed, by the worker or by the watcher: the watcher's streams are
-    discarded.
+    instead of not running. Nothing is printed, by the worker or by the
+    watcher: the watcher's streams are discarded.
     """
     global _PARENT_WATCHER
-    if sys.platform != "darwin" or not os.path.isfile(parent_death.__file__):
+    if sys.platform != "darwin":
         return
     parent_pid = os.environ.get(PARENT_PID_ENV, "")
     if not parent_pid.isdigit():

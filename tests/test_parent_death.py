@@ -56,6 +56,7 @@ from kindly_web_search_mcp_server.scrape import (
     universal_html,
 )
 from tests.harness.anti_flake import (
+    POLL_SLICE_SECONDS,
     READINESS_TIMEOUT_SECONDS,
     REAP_TIMEOUT_SECONDS,
     kill_pid,
@@ -202,6 +203,61 @@ def _kill_survivors(pids: list[int]) -> None:
         kill_pid(pid)
 
 
+def _group_members(pgid: int) -> list[tuple[int, int, str]]:
+    """List a process group's members, on darwin
+
+    Darwin has no ``/proc`` to walk, so a group is enumerated the one way it
+    has: a ``ps`` whose selection is the group id. The read aims nothing, the
+    same concession :func:`wait_for_exec` makes for a comm; and a ``ps`` that
+    fails -- an empty group answers non-zero with nothing on stdout -- is read
+    as no members, not as an error.
+
+    Args:
+        pgid: The process group to enumerate.
+
+    Returns:
+        Each member's pid, its parent's pid, and the program it is running.
+    """
+    completed = subprocess.run(
+        ["ps", "-o", "pid=,ppid=,comm=", "-g", str(pgid)],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    members: list[tuple[int, int, str]] = []
+    for line in completed.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[0].isdecimal() and fields[1].isdecimal():
+            members.append((int(fields[0]), int(fields[1]), " ".join(fields[2:])))
+    return members
+
+
+def _wait_until_no_python_in_group(
+    pgid: int, *, timeout: float = REAP_TIMEOUT_SECONDS
+) -> bool:
+    """Wait, under a bound, for a group to hold no python-named member
+
+    Bounded polling rather than one probe, for the reason
+    :func:`wait_until_gone` is: a probe taken the instant a watcher was
+    signalled cannot tell a live one from an exiting one.
+
+    Args:
+        pgid: The process group to watch.
+        timeout: Seconds to wait before giving up.
+
+    Returns:
+        ``True`` once no member runs python, ``False`` if one still does at
+        the deadline.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        if not any("python" in comm for _, _, comm in _group_members(pgid)):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(POLL_SLICE_SECONDS)
+
+
 @linux_only
 @pytest.mark.subsystem
 def test_a_browser_is_killed_when_the_process_that_launched_it_is_killed() -> None:
@@ -317,6 +373,329 @@ def test_killing_the_server_takes_its_worker_and_the_workers_browser_with_it_on_
                 "worker that launched it: its watcher did not fire."
             )
             survivors.remove(pids["browser_pid"])
+        finally:
+            _kill_survivors(survivors)
+
+
+@darwin_only
+@pytest.mark.subsystem
+def test_a_browser_is_killed_when_the_process_that_launched_it_is_killed_on_darwin() -> None:
+    """Kill the launching process with SIGKILL and find its browser gone, on darwin
+
+    The Linux kernel case's darwin counterpart, on the shape the pool gives a
+    browser: one launching process, one wrapped command. macOS sends no
+    parent-death signal, so what has to fire is the watcher the wrapper forked:
+    it armed ``NOTE_EXIT`` on the launcher and strikes the browser's group --
+    itself included, which the design calls intended and harmless.
+
+    The wait past the ``exec`` is load-bearing, as on Linux: the launcher
+    returns with the wrapper still a Python interpreter, and a ``SIGKILL`` in
+    that window is caught by the wrapper's parent check rather than by the
+    watcher, so the case would pass without ever exercising the kqueue.
+    """
+    argv = [sys.executable, LAUNCHER, "browser", _stand_in(), STAND_IN_SECONDS]
+    with spawned_child(argv, readiness_marker=b"READY", env=_child_env()) as child:
+        browser_pid = _ready_payload(child.ready_line)["browser_pid"]
+        survivors = [browser_pid]
+        try:
+            wait_for_exec(browser_pid, lambda comm: comm.endswith("sleep"))
+
+            kill_pid(child.proc.pid)
+
+            assert wait_until_gone(browser_pid), (
+                f"the browser stand-in {browser_pid} outlived the process that "
+                "launched it: on darwin its watcher did not fire. That is an "
+                "orphaned browser."
+            )
+            survivors.remove(browser_pid)
+        finally:
+            _kill_survivors(survivors)
+
+
+@darwin_only
+@pytest.mark.subsystem
+def test_a_browsers_watcher_is_gone_when_the_browser_exits_normally_on_darwin() -> None:
+    """SIGTERM the browser itself and find its watcher gone with it
+
+    The group kill is the half of the watcher the other cases see; this is the
+    design's other, load-bearing half: the watcher's lifetime is its protected
+    process's lifetime on every path, so a graceful close -- what the pool's
+    own stop sends -- must leave no watcher behind in a dead-and-maybe-reused
+    group, where a later launcher death would find one ready to fire at it.
+
+    After the ``exec`` the watcher is not a pid anything announced. It is the
+    wrapper's fork child, alive in the browser's own group: the launch made
+    the wrapper a group leader and the fork keeps its child in that group. So
+    the group is where the watcher is looked for, and the check that a python
+    is there first, parented to the pid the ``exec`` kept, is what stops this
+    case passing vacuously against a launch that ran unwrapped and forked
+    nothing.
+    """
+    argv = [sys.executable, LAUNCHER, "browser", _stand_in(), STAND_IN_SECONDS]
+    with spawned_child(argv, readiness_marker=b"READY", env=_child_env()) as child:
+        browser_pid = _ready_payload(child.ready_line)["browser_pid"]
+        survivors = [browser_pid]
+        try:
+            wait_for_exec(browser_pid, lambda comm: comm.endswith("sleep"))
+
+            pgid = os.getpgid(browser_pid)
+            watchers = {
+                (pid, parent)
+                for pid, parent, comm in _group_members(pgid)
+                if "python" in comm
+            }
+            assert watchers, (
+                f"no watcher of the browser {browser_pid} was ever in its "
+                f"group {pgid}: the launch ran unwrapped, so the watcher "
+                "checked below never existed and the case proves nothing."
+            )
+            assert {parent for _, parent in watchers} == {browser_pid}, (
+                f"the python in the browser's group is not the wrapper's fork "
+                f"child: {watchers}."
+            )
+
+            os.kill(browser_pid, signal.SIGTERM)
+            assert wait_until_gone(browser_pid), (
+                f"the stand-in {browser_pid} survived its SIGTERM, so whatever "
+                "the watcher check below says is about nothing: no browser "
+                "exited."
+            )
+            survivors.remove(browser_pid)
+
+            assert _wait_until_no_python_in_group(pgid), (
+                f"the browser {browser_pid} exited normally and a watcher "
+                f"stayed in its group {pgid}: the watcher's lifetime is to be "
+                "its protected process's, on every path, not only the ones "
+                "that end in a group kill."
+            )
+        finally:
+            _kill_survivors(survivors)
+
+
+@darwin_only
+@pytest.mark.subsystem
+def test_a_launcher_that_is_an_unreaped_zombie_still_pulls_the_trigger_on_darwin() -> (
+    None
+):
+    """Treat a refused launcher filter as the death it is
+
+    kqueue refuses to arm ``NOTE_EXIT`` on a process that is already a zombie
+    (``ESRCH``), and ``kill(pid, 0)`` reads a zombie alive, so every probe the
+    watcher has is blind to that corpse. One shared changelist turned a
+    single corpse into a refused registration for both filters and a watcher
+    left polling a launcher it can never see die: a browser orphaned in the
+    very window the watcher exists to close, silently unprotected. The
+    arming this case pins -- one filter per registration, the launcher's
+    ``ESRCH`` firing the kill under the same guard as an event -- is what
+    closes it, against a real corpse.
+
+    The launcher is a process that has exited and not been reaped, and the
+    case checks its ``Z`` state before starting the watcher, which is what
+    keeps the case honest: with the shared-changelist arming this watcher
+    polls until something reaps the corpse, and nothing here ever will.
+    """
+    launcher = subprocess.Popen(["true"])
+    try:
+        deadline = time.monotonic() + 5.0
+        state = ""
+        while time.monotonic() < deadline:
+            state = subprocess.run(
+                ["ps", "-o", "state=", "-p", str(launcher.pid)],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout.strip()
+            if state.startswith("Z"):
+                break
+            time.sleep(POLL_SLICE_SECONDS)
+        assert state.startswith("Z"), (
+            f"the launcher {launcher.pid} never became a zombie (state "
+            f"{state!r}): the precondition is gone and the case proves "
+            "nothing."
+        )
+
+        guard = subprocess.Popen(
+            [_stand_in(), STAND_IN_SECONDS],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            watcher = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-P",
+                    "-S",
+                    parent_death.__file__,
+                    "--watch",
+                    str(launcher.pid),
+                    "--guard",
+                    str(guard.pid),
+                    "--kill",
+                    str(guard.pid),
+                    "--kill-group",
+                    str(guard.pid),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                # Reap-based, not probe-based: a live pid that died and was
+                # recycled would read alive to kill(pid, 0), and this is the
+                # one case in the suite where that confusion is the finding.
+                try:
+                    guard.wait(timeout=REAP_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    guard_died = False
+                else:
+                    guard_died = True
+                assert guard_died, (
+                    f"the stand-in {guard.pid} outlived an unreaped launcher "
+                    f"{launcher.pid}: the watcher took a corpse for a live "
+                    "launcher and polls it forever. That is an orphaned "
+                    "browser."
+                )
+            finally:
+                # Belt-and-braces: the watcher should already have exited
+                # with its kill. A terminated one is not an error.
+                if watcher.poll() is None:
+                    watcher.terminate()
+        finally:
+            if pid_is_alive(guard.pid):
+                kill_pid(guard.pid)
+    finally:
+        launcher.wait()
+
+
+@darwin_only
+@pytest.mark.subsystem
+def test_a_launched_browser_is_the_program_asked_for_in_its_own_group_on_darwin(
+    tmp_path: Path,
+) -> None:
+    """Find nothing of the wrapper left in a process it launched, on darwin
+
+    The Linux case's counterpart, probed where there is no ``/proc``:
+    ``ps`` answers for the parent, ``os.getpgid`` and ``os.getsid`` for the
+    group and the session. The dispositions are proven by their action -- the
+    stand-in is struck with ``SIGPIPE``, then a second launch with
+    ``SIGXFSZ`` -- because Python ignores both at start-up and an ignored
+    disposition survives ``exec``: a wrapper that skipped the reset leaves a
+    stand-in that shrugs the signal off, and the case fails.
+
+    The environment has no external probe for a ``sleep``: ``ps -E`` shows an
+    interpreter's environment and not a C binary's. So the third launch's
+    stand-in is an interpreter of its own, reporting the environment the
+    ``exec`` handed it -- what the Linux case reads out of ``/proc``.
+
+    Args:
+        tmp_path: Per-test directory for the witness's report.
+    """
+    argv = [sys.executable, LAUNCHER, "browser", _stand_in(), STAND_IN_SECONDS]
+    with spawned_child(argv, readiness_marker=b"READY", env=_child_env()) as child:
+        browser_pid = _ready_payload(child.ready_line)["browser_pid"]
+        survivors = [browser_pid]
+        try:
+            wait_for_exec(browser_pid, lambda comm: comm.endswith("sleep"))
+
+            def ps_field(field: str) -> str:
+                """Read one field of the stand-in's ``ps`` line
+
+                Args:
+                    field: The ``ps`` keyword, such as ``ppid``.
+
+                Returns:
+                    The field's value, stripped.
+                """
+                out = subprocess.run(
+                    ["ps", "-o", f"{field}=", "-p", str(browser_pid)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert out.returncode == 0, (
+                    f"the stand-in {browser_pid} is gone before its `ps` "
+                    f"probe ({field}): nothing below would be about a live "
+                    "browser."
+                )
+                return out.stdout.strip()
+
+            assert ps_field("ppid") == str(child.proc.pid), (
+                "the launched process's parent is not the launcher: the "
+                "wrapper started the command instead of becoming it."
+            )
+            assert os.getpgid(browser_pid) == browser_pid, (
+                "the launched process does not lead its own process group."
+            )
+            assert os.getsid(browser_pid) == browser_pid, (
+                "the launched process does not lead its own session."
+            )
+            assert pid_is_alive(browser_pid)
+
+            os.kill(browser_pid, signal.SIGPIPE)
+            assert wait_until_gone(browser_pid), (
+                f"the stand-in {browser_pid} survived SIGPIPE: it runs with "
+                "the wrapper's ignored disposition instead of the default "
+                "action a direct spawn gives."
+            )
+            survivors.remove(browser_pid)
+        finally:
+            _kill_survivors(survivors)
+
+    # The first strike consumed its process, so the second signal launches
+    # its own stand-in.
+    with spawned_child(argv, readiness_marker=b"READY", env=_child_env()) as child:
+        browser_pid = _ready_payload(child.ready_line)["browser_pid"]
+        survivors = [browser_pid]
+        try:
+            wait_for_exec(browser_pid, lambda comm: comm.endswith("sleep"))
+
+            os.kill(browser_pid, signal.SIGXFSZ)
+            assert wait_until_gone(browser_pid), (
+                f"the stand-in {browser_pid} survived SIGXFSZ: it runs with "
+                "the wrapper's ignored disposition instead of the default "
+                "action a direct spawn gives."
+            )
+            survivors.remove(browser_pid)
+        finally:
+            _kill_survivors(survivors)
+
+    witness_report = tmp_path / "witness_env"
+    witness_code = (
+        "import os, sys, time\n"
+        "with open(sys.argv[1], 'w') as handle:\n"
+        f"    handle.write(os.environ.get('{MARKER_ENV}', 'ABSENT'))\n"
+        "time.sleep(30)\n"
+    )
+    witness_argv = [
+        sys.executable,
+        LAUNCHER,
+        "browser",
+        sys.executable,
+        "-c",
+        witness_code,
+        str(witness_report),
+    ]
+    with spawned_child(
+        witness_argv, readiness_marker=b"READY", env=_child_env()
+    ) as child:
+        witness_pid = _ready_payload(child.ready_line)["browser_pid"]
+        survivors = [witness_pid]
+        try:
+            # The report file can only be written by the process the wrapper
+            # became, so its existence is the wait past the ``exec``.
+            deadline = time.monotonic() + READINESS_TIMEOUT_SECONDS
+            while not witness_report.exists() and time.monotonic() < deadline:
+                time.sleep(POLL_SLICE_SECONDS)
+            assert witness_report.exists(), (
+                f"the witness {witness_pid} never reported: the case would "
+                "assert on nothing."
+            )
+            assert witness_report.read_text() == "present", (
+                "the launcher's environment did not reach the launched "
+                "process through the wrapper's exec."
+            )
         finally:
             _kill_survivors(survivors)
 
