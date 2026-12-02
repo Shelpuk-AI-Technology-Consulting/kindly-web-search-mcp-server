@@ -16,6 +16,7 @@ from starlette.middleware.cors import CORSMiddleware
 
 from .models import GetContentResponse, WebSearchResponse
 from .content.resolver import resolve_page_content_markdown
+from .scrape.chromium_pool import close_browsers_on_termination
 from .search import any_provider_configured, provider_env_vars, search_web
 from .utils.diagnostics import (
     Diagnostics,
@@ -280,41 +281,43 @@ def main(argv: list[str] | None = None) -> None:
     if warning:
         LOGGER.warning(warning)
 
-    if transport in ("sse", "streamable-http"):
-        host, port = _resolve_host_port(args.host, args.port)
-        # FastMCP settings are the source of truth for host/port in HTTP transports.
-        # We mutate them at runtime to allow env/CLI overrides even if defaults were
-        # passed during FastMCP initialization.
-        for key, value in (("host", host), ("port", port)):
-            if hasattr(mcp, "settings") and hasattr(mcp.settings, key):
-                setattr(mcp.settings, key, value)
+    # A signal that ends the server must not leave its pooled browsers running.
+    with close_browsers_on_termination():
+        if transport in ("sse", "streamable-http"):
+            host, port = _resolve_host_port(args.host, args.port)
+            # FastMCP settings are the source of truth for host/port in HTTP transports.
+            # We mutate them at runtime to allow env/CLI overrides even if defaults were
+            # passed during FastMCP initialization.
+            for key, value in (("host", host), ("port", port)):
+                if hasattr(mcp, "settings") and hasattr(mcp.settings, key):
+                    setattr(mcp.settings, key, value)
 
-        # Branch on the resolved transport, not on `hasattr`: `streamable_http_app`
-        # exists on every supported SDK version, so probing for it always selected
-        # Streamable HTTP, making `--sse` serve /mcp while /sse returned 404. Passing
-        # `args.mount_path` here is also what keeps `--mount-path` from being a no-op.
-        asgi_app = (
-            mcp.sse_app(args.mount_path)
-            if transport == "sse"
-            else mcp.streamable_http_app()
-        )
+            # Branch on the resolved transport, not on `hasattr`: `streamable_http_app`
+            # exists on every supported SDK version, so probing for it always selected
+            # Streamable HTTP, making `--sse` serve /mcp while /sse returned 404. Passing
+            # `args.mount_path` here is also what keeps `--mount-path` from being a no-op.
+            asgi_app = (
+                mcp.sse_app(args.mount_path)
+                if transport == "sse"
+                else mcp.streamable_http_app()
+            )
 
-        # NB: allow_credentials=True will require explicit methods & headers
-        app = CORSMiddleware(
-            asgi_app,
-            allow_origin_regex=_cors_origin_regex(CORS_ALLOW_ORIGINS),
-            allow_credentials=False,
-            allow_methods=["*"],
-            allow_headers=["*"],
-            expose_headers=["mcp-session-id", "mcp-protocol-version"],
-        )
-        uvicorn.run(app, host=host, port=port)
-    else:
-        try:
-            mcp.run(transport=transport, mount_path=args.mount_path)
-        except TypeError:
-            # Backward-compat: older MCP SDKs may not accept `mount_path`.
-            mcp.run(transport=transport)
+            # NB: allow_credentials=True will require explicit methods & headers
+            app = CORSMiddleware(
+                asgi_app,
+                allow_origin_regex=_cors_origin_regex(CORS_ALLOW_ORIGINS),
+                allow_credentials=False,
+                allow_methods=["*"],
+                allow_headers=["*"],
+                expose_headers=["mcp-session-id", "mcp-protocol-version"],
+            )
+            uvicorn.run(app, host=host, port=port)
+        else:
+            try:
+                mcp.run(transport=transport, mount_path=args.mount_path)
+            except TypeError:
+                # Backward-compat: older MCP SDKs may not accept `mount_path`.
+                mcp.run(transport=transport)
 
 
 

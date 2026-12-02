@@ -68,6 +68,34 @@ ships it as `0`. `tests/test_nodriver_worker_launch_resolvers.py` covers it.
   teardown happens from both async and interpreter-exit contexts. A new teardown
   path that only handles one leaves orphaned Chromium processes on the user's
   machine. Check `_register_shutdown` still covers the change.
+- **A browser must not outlive the process that launched it**
+  (`.system_design/SYSTEM_DESIGN.md` §1.7; 196 orphans were found in
+  production). Four things hold that, and a change that loosens one is a
+  critical finding:
+  - `chromium_pool.close_browsers_on_termination` handles `SIGTERM`, `SIGHUP`
+    and `SIGINT` while `server.main` serves. Its handler closes the pool
+    synchronously and never returns. Replacing that with `sys.exit()` or a
+    cancellation hangs the stdio server, whose stdin reader cannot be
+    cancelled; that was measured, not assumed.
+  - On Linux a browser and a worker each ask the kernel for `SIGKILL` when
+    their parent dies (`scrape/parent_death.py`). A browser is started through
+    that file as a wrapper, by `_launch_chromium`, for both browser paths. The
+    worker makes the call itself, first thing in `nodriver_worker.main`, with
+    the server's pid handed to it in `KINDLY_NODRIVER_PARENT_PID`; that is why
+    `_run_worker_command` still executes its command exactly as given. A new
+    spawn of a browser or a worker that bypasses this is an orphan waiting for
+    a `SIGKILL`.
+  - The kernel ties the parent-death signal to the spawning **thread**. Both
+    spawns run on the event loop's thread, which is the main thread. Moving
+    either into an executor thread kills the browser when that thread ends.
+  - The wrapper carries the browser's whole command line, proxy credentials
+    included, and writes none of it anywhere. It also `exec`s whatever it is
+    given, which is why everything in `parent_death.py` is module-private.
+  `tests/test_parent_death.py` and `tests/test_browser_shutdown_signals.py`
+  kill and signal real processes to hold these; a change here with no
+  movement there is a finding. On macOS and Windows a hard kill still leaves
+  the browser running, and so does one of a snap-packaged Chromium: documented
+  limits, not regressions.
 - **The idle close (`KINDLY_NODRIVER_BROWSER_IDLE_TIMEOUT_SECONDS`) detaches a
   browser before terminating it, and `acquire` disarms the timer as soon as it
   has the slot.** Either reordered hands a request a browser that is being

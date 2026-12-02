@@ -14,6 +14,7 @@ import httpx
 
 from .chromium_pool import ChromiumSlot, get_chromium_pool, reuse_enabled
 from .extract import extract_content_as_markdown
+from .parent_death import PARENT_PID_ENV
 from .sanitize import sanitize_markdown
 from .worker_runner import (
     _remove_worker_profile_directory,
@@ -310,6 +311,8 @@ async def fetch_html_via_nodriver(
         )
 
         env = _maybe_add_src_to_pythonpath(dict(os.environ))
+        # On Linux the worker asks the kernel to kill it if this process dies first.
+        env[PARENT_PID_ENV] = str(os.getpid())
 
         # Ensure nodriver can find the browser: if we have a resolved browser path,
         # propagate it via environment variables that nodriver recognizes.

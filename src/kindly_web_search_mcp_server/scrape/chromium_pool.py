@@ -6,11 +6,14 @@ import contextlib
 import math
 import os
 import random
+import signal
 import socket
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
-from typing import Iterable
+from types import FrameType
+from typing import Any, Iterable, Iterator
 
 from ..utils.diagnostics import Diagnostics
 from . import nodriver_worker as worker
@@ -689,3 +692,74 @@ def _register_shutdown(pool: ChromiumPool) -> None:
         pool.shutdown_sync()
 
     atexit.register(_shutdown)
+
+
+#: The signals that tell a process to stop, and whose default action ends it
+#: with ``atexit`` unrun and every pooled browser still running. By name,
+#: because ``SIGHUP`` does not exist on Windows.
+_STOP_SIGNAL_NAMES = ("SIGTERM", "SIGHUP", "SIGINT")
+
+
+def _close_browsers_and_die(signum: int, frame: FrameType | None) -> None:
+    """Close every pooled browser, then end the process with the signal it received
+
+    The handler :func:`close_browsers_on_termination` installs. It does its work
+    here, synchronously, and never returns. It does not ask the event loop to
+    unwind: the stdio transport reads stdin in a thread that cannot be
+    cancelled, so an unwind waits for input that is not coming, and a stop that
+    hangs ends in the ``SIGKILL`` that leaves the browser behind.
+    ``.system_design/SYSTEM_DESIGN.md`` §1.7 has the measurements.
+
+    The process ends by the signal itself, so its parent sees the true cause.
+    ``os._exit`` is reached only by PID 1 of a container, where the kernel
+    ignores a signal whose action is the default one.
+
+    Args:
+        signum: The signal being handled.
+        frame: The interrupted frame, unused.
+    """
+    # A second stop request must not re-enter a shutdown that is half done.
+    for name in _STOP_SIGNAL_NAMES:
+        signal.signal(getattr(signal, name), signal.SIG_IGN)
+    try:
+        if _POOL is not None:
+            _POOL.shutdown_sync()
+    finally:
+        signal.signal(signum, signal.SIG_DFL)
+        signal.raise_signal(signum)
+        os._exit(128 + signum)
+
+
+@contextlib.contextmanager
+def close_browsers_on_termination() -> Iterator[None]:
+    """Close the pooled browsers when the process is told to stop while serving
+
+    Puts :func:`_close_browsers_and_die` on ``SIGTERM``, ``SIGHUP`` and
+    ``SIGINT`` for the duration of the ``with`` block and restores what was
+    there afterwards. Without it those signals end the process with ``atexit``
+    unrun, and the browsers, which lead sessions of their own, run on.
+
+    Only a default disposition is replaced. A signal that is ignored was
+    ignored on purpose (``nohup``, a background job), and a handler somebody
+    else installed is theirs.
+
+    Nothing is installed on Windows, which delivers a stop as
+    ``TerminateProcess``, nor off the main thread, where ``signal.signal``
+    raises.
+
+    Yields:
+        Nothing. The handlers are in force inside the block.
+    """
+    if os.name != "posix" or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    replaced: dict[int, Any] = {}
+    for name in _STOP_SIGNAL_NAMES:
+        signum = getattr(signal, name)
+        if signal.getsignal(signum) in (signal.SIG_DFL, signal.default_int_handler):
+            replaced[signum] = signal.signal(signum, _close_browsers_and_die)
+    try:
+        yield
+    finally:
+        for signum, previous in replaced.items():
+            signal.signal(signum, previous)

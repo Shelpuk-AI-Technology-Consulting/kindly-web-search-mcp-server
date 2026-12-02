@@ -18,7 +18,7 @@ import tempfile
 import time
 from typing import TextIO
 
-# The only package import in this module. This worker is otherwise stdlib-only
+# The first of two package imports in this module. This worker is otherwise stdlib-only
 # because it runs as a `python -m` subprocess, but `utils.diagnostics` is itself
 # stdlib-only behind empty package `__init__` files, so the import is free. Sharing
 # the redaction keeps one definition of what a credential looks like -- and, since
@@ -27,6 +27,9 @@ from typing import TextIO
 # by a comment, and the two had already diverged: only the shared one survives a
 # payload that will not serialize.
 from ..utils.diagnostics import apply_line_limit, encode_frame, redact_url_credentials
+
+# The second package import, free for the same reason: stdlib-only.
+from .parent_death import _die_with_parent_from_env, _wrap_command
 
 
 class _NullTextIO(io.TextIOBase):
@@ -596,8 +599,8 @@ async def _launch_chromium(
 ) -> asyncio.subprocess.Process:
     # Discard Chromium stdout/stderr to avoid deadlocks on filled pipes.
     return await asyncio.create_subprocess_exec(
-        executable_path,
-        *args,
+        # On Linux the kernel then kills the browser if this process dies first.
+        *_wrap_command([executable_path, *args]),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
@@ -1274,6 +1277,9 @@ async def _main_async(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    # First, before anything can hang: a worker whose server died answers to nobody.
+    _die_with_parent_from_env()
+
     parser = argparse.ArgumentParser(description="Fetch rendered HTML via headless nodriver.")
     parser.add_argument("--url", required=True)
     parser.add_argument("--referer", required=False, default=None)
