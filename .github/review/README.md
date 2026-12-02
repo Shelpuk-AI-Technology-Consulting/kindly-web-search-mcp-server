@@ -128,8 +128,8 @@ To enable the workflow on this repository:
    automation. A test fails if any job ever declares a cap its runner will not
    honour — including a matrix job, which is held to the LOWEST ceiling among the
    labels its matrix can produce.
-3. Open a pull request. The `review` check appears on it.
-4. Once it has run green once, make `review` a required status check on `main`.
+4. Open a pull request. The `review` check appears on it.
+5. Once it has run green once, make `review` a required status check on `main`.
 
 ### The egress guarantee
 
@@ -166,7 +166,7 @@ image — check the preflight step's warnings first.
 
 And one that is not a failure at all: **a check that never appears, or appears
 and stays queued for ever, is a runner-label problem, not a review problem.** See
-step 2 above.
+step 3 above.
 
 ---
 

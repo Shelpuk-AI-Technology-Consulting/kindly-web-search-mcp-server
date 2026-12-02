@@ -8582,10 +8582,17 @@ class DependabotIsTheOnlyAllowedBotTests(unittest.TestCase):
         """
 
         for name in ("Claude review", "Claude review (second attempt)"):
+            # Only the action's `with:` inputs count: the same line under `env:`
+            # would pass a whole-body scan while the gate stayed closed.
+            with_block = []
+            for line in _step(name).split("\n        with:\n", 1)[1].splitlines():
+                if line.strip() and not line.startswith("          "):
+                    break  # the next step key (`env:`, `if:` ...) ends `with:`
+                with_block.append(line)
             settings = [
                 line.strip()
-                for line in _step(name).splitlines()
-                if line.strip().startswith("allowed_bots:")
+                for line in with_block
+                if line.startswith("          allowed_bots:")
             ]
             self.assertEqual(settings, ['allowed_bots: "dependabot[bot]"'], name)
 
