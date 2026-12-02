@@ -214,6 +214,26 @@ adding `pull_request_target`, which runs in the base-branch context **with**
 secrets and is the classic exfiltration vector; and dropping the head-repository
 comparison.
 
+## Bots
+
+Exactly one bot may start a review: `allowed_bots: "dependabot[bot]"`, on both
+attempts, pinned by `DependabotIsTheOnlyAllowedBotTests`. The action refuses any
+other bot actor. Dependabot's branches live in this repository, so the `if:`
+above admits them; its runs see only **Dependabot** secrets, which is why the two
+`KITTY_*` secrets are stored there too (`.github/review/README.md`, setup step 2).
+
+What this admits, stated plainly: a Dependabot pull request's description quotes
+upstream release notes, which are third-party text, and that text reaches the
+prompt, as public comments on any pull request already do. The reviewer can
+read the bridge credential (from the kitty store or its own environment), and
+`post_review.py` does not redact it. The fix that would hold is redaction at the
+posting boundary, keyed on the credential store's values; denying a directory
+would not.
+
+Widening `allowed_bots` (another bot, or `*`) is a **critical** finding. `*`
+admits every App that can push a branch here, not only the actor we decided to
+trust.
+
 ## `docker-publish.yml`
 
 Every section above is about the review system and the merge gate. This one is about

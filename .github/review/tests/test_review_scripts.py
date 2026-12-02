@@ -8566,6 +8566,37 @@ class SchemaEvidenceWiringTests(unittest.TestCase):
         self.assertIn("json_schema=$SCHEMA", body)
 
 
+class DependabotIsTheOnlyAllowedBotTests(unittest.TestCase):
+    """Dependabot's pull requests are reviewed; no other bot can start a review.
+
+    The action refuses every bot actor unless `allowed_bots` names it, and the
+    refusal reads as `fatal, no execution record` -- measured on PR #111, where
+    every Dependabot pull request failed this check before a model was reached.
+    """
+
+    def test_both_attempts_allow_exactly_dependabot(self):
+        """Exactly `dependabot[bot]`, never `*`, on both attempts.
+
+        `*` would admit every App that can push a branch here, not only the one
+        actor we decided to trust; the action's own docs warn against it.
+        """
+
+        for name in ("Claude review", "Claude review (second attempt)"):
+            # Only the action's `with:` inputs count: the same line under `env:`
+            # would pass a whole-body scan while the gate stayed closed.
+            with_block = []
+            for line in _step(name).split("\n        with:\n", 1)[1].splitlines():
+                if line.strip() and not line.startswith("          "):
+                    break  # the next step key (`env:`, `if:` ...) ends `with:`
+                with_block.append(line)
+            settings = [
+                line.strip()
+                for line in with_block
+                if line.startswith("          allowed_bots:")
+            ]
+            self.assertEqual(settings, ['allowed_bots: "dependabot[bot]"'], name)
+
+
 class PromptRootObjectTests(unittest.TestCase):
     """AC14 (upstream). One line against a live upstream defect.
 

@@ -1048,6 +1048,19 @@ jobs:
           # Use the workflow token rather than a Claude GitHub App token, so the
           # review does not depend on the App being installed.
           github_token: ${{ secrets.GITHUB_TOKEN }}
+          # The action refuses any bot actor not named here, and the refusal
+          # surfaces as `fatal, no execution record` -- as measured on PR #111,
+          # where every Dependabot pull request failed this check that way.
+          # Exactly one bot, never `*`: the allow-list should name the actors we
+          # trust, not every App that can push a branch here. Bots always count
+          # as authors without write access, so `restrict_untrusted_prs` (left
+          # at its default, `true`) also denies the action's list of common
+          # code-running commands. That list is best-effort, not a sandbox --
+          # `Bash(awk:*)` below is not on it. A Dependabot run also sees only
+          # Dependabot secrets,
+          # so the two KITTY_* secrets must exist there too -- see
+          # .github/review/README.md.
+          allowed_bots: "dependabot[bot]"
           settings: |
             {
               "defaultMode": "bypassPermissions"
@@ -1279,6 +1292,7 @@ jobs:
           path_to_claude_code_executable: ${{ steps.kitty.outputs.wrapper_path }}
           anthropic_api_key: ${{ secrets.KITTY_CREDENTIALS_JSON }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
+          allowed_bots: "dependabot[bot]"
           settings: |
             {
               "defaultMode": "bypassPermissions"
