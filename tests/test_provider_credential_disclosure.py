@@ -115,6 +115,13 @@ class DisclosureCase:
 
 DISCLOSURE_CASES: tuple[DisclosureCase, ...] = (
     DisclosureCase(
+        "context",
+        "Context.dev",
+        {"CONTEXT_DEV_API_KEY": f"context-{SENTINEL}"},
+        f"context-{SENTINEL}",
+        False,
+    ),
+    DisclosureCase(
         "serper",
         "Serper",
         {"SERPER_API_KEY": f"serper-{SENTINEL}"},

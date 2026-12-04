@@ -281,6 +281,27 @@ class TestSearchRouter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out[0].link, "https://serply.example")
         mock_apifare.assert_not_awaited()
 
+    async def test_prefers_apifare_over_context_when_both_keys(self) -> None:
+        from kindly_web_search_mcp_server.search import PROVIDERS, search_web
+
+        with patch.dict(os.environ):
+            for provider in PROVIDERS:
+                os.environ.pop(provider.env_var, None)
+            os.environ["APIFARE_TOKEN"] = "apifare_test"
+            os.environ["CONTEXT_DEV_API_KEY"] = "context_test"
+            with (
+                patch(
+                    "kindly_web_search_mcp_server.search.search_apifare", new_callable=AsyncMock
+                ) as apifare,
+                patch(
+                    "kindly_web_search_mcp_server.search.search_context", new_callable=AsyncMock
+                ) as context,
+            ):
+                apifare.return_value = []
+                await search_web("q", num_results=1)
+                apifare.assert_awaited_once()
+                context.assert_not_awaited()
+
     async def test_raises_when_no_provider_configured(self) -> None:
         from kindly_web_search_mcp_server.search import WebSearchProviderError, search_web
 

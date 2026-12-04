@@ -47,6 +47,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from kindly_web_search_mcp_server.models import WebSearchResult
 from kindly_web_search_mcp_server.search.apifare import ApifareError, search_apifare
+from kindly_web_search_mcp_server.search.context import ContextError, search_context
 from kindly_web_search_mcp_server.search.searxng import SearxngError, search_searxng
 from kindly_web_search_mcp_server.search.serpbase import SerpbaseError, search_serpbase
 from kindly_web_search_mcp_server.search.serper import SerperError, search_serper
@@ -88,6 +89,14 @@ class ProviderCase:
 
 
 PROVIDER_CASES: tuple[ProviderCase, ...] = (
+    ProviderCase(
+        "context",
+        search_context,
+        {"CONTEXT_DEV_API_KEY": "test_key"},
+        ContextError,
+        httpx.HTTPStatusError,
+        httpx.ReadTimeout,
+    ),
     ProviderCase(
         "serper",
         search_serper,
