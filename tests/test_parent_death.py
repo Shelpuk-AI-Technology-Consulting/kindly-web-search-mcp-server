@@ -66,7 +66,9 @@ from tests.harness.anti_flake import (
     wait_until_gone,
 )
 
-LAUNCHER = str(Path(__file__).resolve().parent / "child_processes" / "browser_launcher.py")
+LAUNCHER = str(
+    Path(__file__).resolve().parent / "child_processes" / "browser_launcher.py"
+)
 
 #: Where the children import the package from when it is not installed, which
 #: is what ``tests/conftest.py`` does for this process.
@@ -302,7 +304,14 @@ def test_killing_the_server_takes_its_worker_and_the_workers_browser_with_it(
         tmp_path: Per-test directory for the worker's pid file.
     """
     pid_file = tmp_path / "pids.json"
-    argv = [sys.executable, LAUNCHER, "server", str(pid_file), _stand_in(), STAND_IN_SECONDS]
+    argv = [
+        sys.executable,
+        LAUNCHER,
+        "server",
+        str(pid_file),
+        _stand_in(),
+        STAND_IN_SECONDS,
+    ]
     with spawned_child(argv, readiness_marker=b"READY", env=_child_env()) as child:
         pids = _read_pid_file(pid_file)
         survivors = [pids["browser_pid"], pids["worker_pid"]]
@@ -380,7 +389,9 @@ def test_killing_the_server_takes_its_worker_and_the_workers_browser_with_it_on_
 
 @darwin_only
 @pytest.mark.subsystem
-def test_a_browser_is_killed_when_the_process_that_launched_it_is_killed_on_darwin() -> None:
+def test_a_browser_is_killed_when_the_process_that_launched_it_is_killed_on_darwin() -> (
+    None
+):
     """Kill the launching process with SIGKILL and find its browser gone, on darwin
 
     The Linux kernel case's darwin counterpart, on the shape the pool gives a
@@ -766,13 +777,17 @@ def test_the_wrapper_does_not_run_the_command_for_a_parent_that_is_gone(
         """
         wrapped = parent_death._wrap_command([touch, str(marker)])
         wrapped[wrapped.index(str(os.getpid()))] = str(expected_parent_pid)
-        return subprocess.run(wrapped, check=False, timeout=REAP_TIMEOUT_SECONDS).returncode
+        return subprocess.run(
+            wrapped, check=False, timeout=REAP_TIMEOUT_SECONDS
+        ).returncode
 
     assert run_wrapper(os.getppid()) != 0
     assert not marker.exists(), "the command ran for a parent that was not its own."
 
     assert run_wrapper(os.getpid()) == 0
-    assert marker.exists(), "the control did not run, so the refusal above proves nothing."
+    assert marker.exists(), (
+        "the control did not run, so the refusal above proves nothing."
+    )
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
@@ -924,7 +939,9 @@ class _RecordingLibc:
         error: Raised by :meth:`prctl` instead of returning, when set.
     """
 
-    def __init__(self, calls: list[tuple[Any, ...]], error: Exception | None = None) -> None:
+    def __init__(
+        self, calls: list[tuple[Any, ...]], error: Exception | None = None
+    ) -> None:
         """Remember where to record and whether to fail
 
         Args:
@@ -980,9 +997,13 @@ def test_the_wrapper_asks_for_sigkill_checks_its_parent_then_becomes_the_command
     monkeypatch.setattr(ctypes, "CDLL", lambda name: _RecordingLibc(calls))
     monkeypatch.setattr(os, "getppid", getppid)
     monkeypatch.setattr(
-        signal, "signal", lambda signum, action: calls.append(("signal", signum, action))
+        signal,
+        "signal",
+        lambda signum, action: calls.append(("signal", signum, action)),
     )
-    monkeypatch.setattr(os, "execvp", lambda file, argv: calls.append(("execvp", file, argv)))
+    monkeypatch.setattr(
+        os, "execvp", lambda file, argv: calls.append(("execvp", file, argv))
+    )
 
     parent_death._main(["4242", "/opt/chrome", "--headless=new"])
 
@@ -1118,7 +1139,9 @@ def test_a_refused_prctl_does_not_stop_the_process_from_running(
     """
     calls: list[tuple[Any, ...]] = []
     refused = OSError("prctl is not permitted here")
-    monkeypatch.setattr(ctypes, "CDLL", lambda name: _RecordingLibc(calls, error=refused))
+    monkeypatch.setattr(
+        ctypes, "CDLL", lambda name: _RecordingLibc(calls, error=refused)
+    )
     monkeypatch.setattr(os, "getppid", lambda: 4242)
 
     parent_death._die_with_parent(4242)
@@ -1126,7 +1149,9 @@ def test_a_refused_prctl_does_not_stop_the_process_from_running(
     assert calls == [("prctl", 1, signal.SIGKILL)]
 
 
-def test_off_linux_nothing_is_asked_of_the_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_off_linux_nothing_is_asked_of_the_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Return at once on a platform with no parent-death signal
 
     The worker calls this on every platform, and the parent pid it is handed
@@ -1268,7 +1293,9 @@ async def test_launch_chromium_spawns_the_wrapped_command(
         spawned["kwargs"] = kwargs
         return "process"
 
-    monkeypatch.setattr(nodriver_worker, "_wrap_command", lambda command: ["WRAPPED", *command])
+    monkeypatch.setattr(
+        nodriver_worker, "_wrap_command", lambda command: ["WRAPPED", *command]
+    )
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
 
     result = await nodriver_worker._launch_chromium("/opt/chrome", ["--headless=new"])

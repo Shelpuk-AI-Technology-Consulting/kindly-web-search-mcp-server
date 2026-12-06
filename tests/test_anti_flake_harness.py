@@ -154,6 +154,7 @@ CHATTY_SOURCE = (
     "time.sleep(60)\n"
 )
 
+
 def _raise_assertion_error() -> None:
     """Raise the failure the capture cases drive.
 
@@ -202,6 +203,7 @@ def _recording_killer(seen: list[int]) -> Any:
     Returns:
         A callable suitable for the harness's ``kill`` parameter.
     """
+
     def record_and_kill(pid: int) -> None:
         seen.append(pid)
         kill_pid(pid)
