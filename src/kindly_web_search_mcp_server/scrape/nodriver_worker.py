@@ -29,7 +29,8 @@ from typing import TextIO
 from ..utils.diagnostics import apply_line_limit, encode_frame, redact_url_credentials
 
 # The second package import, free for the same reason: stdlib-only.
-from .parent_death import _die_with_parent_from_env, _wrap_command
+from . import parent_death
+from .parent_death import PARENT_PID_ENV, _die_with_parent_from_env, _wrap_command
 
 
 class _NullTextIO(io.TextIOBase):
@@ -235,7 +236,9 @@ def _patch_nodriver_network_encoding(exc: SyntaxError) -> bool:
     except FileNotFoundError as file_exc:
         raise RuntimeError(f"nodriver network.py not found at {path}") from file_exc
     except PermissionError as file_exc:
-        raise RuntimeError(f"nodriver network.py is not writable at {path}") from file_exc
+        raise RuntimeError(
+            f"nodriver network.py is not writable at {path}"
+        ) from file_exc
 
     lines = content.splitlines(keepends=True)
     if _has_encoding_cookie(lines):
@@ -252,7 +255,9 @@ def _patch_nodriver_network_encoding(exc: SyntaxError) -> bool:
         try:
             os.replace(tmp_path, path)
         except OSError as replace_exc:
-            raise RuntimeError(f"Failed to replace nodriver network.py at {path}") from replace_exc
+            raise RuntimeError(
+                f"Failed to replace nodriver network.py at {path}"
+            ) from replace_exc
     finally:
         try:
             if os.path.exists(tmp_path):
@@ -283,7 +288,10 @@ def _suppress_unraisable_exceptions() -> None:
 
         if isinstance(exc, ValueError) and "I/O operation on closed pipe" in msg:
             return
-        if "BaseSubprocessTransport.__del__" in err_msg or "ProactorBasePipeTransport.__del__" in err_msg:
+        if (
+            "BaseSubprocessTransport.__del__" in err_msg
+            or "ProactorBasePipeTransport.__del__" in err_msg
+        ):
             return
 
         return original(unraisable)
@@ -305,7 +313,13 @@ def _resolve_browser_executable_path(explicit_path: str | None) -> str | None:
         if value:
             return value
 
-    for name in ("chromium", "google-chrome", "google-chrome-stable", "chrome", "chromium-browser"):
+    for name in (
+        "chromium",
+        "google-chrome",
+        "google-chrome-stable",
+        "chrome",
+        "chromium-browser",
+    ):
         resolved = shutil.which(name)
         if resolved:
             return resolved
@@ -395,7 +409,9 @@ def _detect_chrome_version(executable_path: str | None) -> str:
     try:
         result = subprocess.run(
             [executable_path, "--version"],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True,
+            text=True,
+            timeout=5,
         )
         output = (result.stdout or "").strip()
         # Chromium outputs e.g. "Chromium 131.0.6778.204" or "Google Chrome 131.0.6778.204"
@@ -448,7 +464,9 @@ def _resolve_devtools_ready_timeout_seconds() -> float:
     - The universal loader runs this worker in a subprocess with its own overall timeout.
       Keep defaults conservative and allow env overrides for slow cold starts (e.g., Snap).
     """
-    raw = (os.environ.get("KINDLY_NODRIVER_DEVTOOLS_READY_TIMEOUT_SECONDS") or "").strip()
+    raw = (
+        os.environ.get("KINDLY_NODRIVER_DEVTOOLS_READY_TIMEOUT_SECONDS") or ""
+    ).strip()
     try:
         # Windows cold starts (first run + antivirus scans of fresh user-data-dir) can
         # easily exceed a 6s budget. Keep this bounded, but more forgiving by default.
@@ -463,7 +481,9 @@ def _resolve_worker_timeout_seconds() -> float:
     return effective
 
 
-def _resolve_worker_timeout_details() -> tuple[float, float, float, bool, bool, bool, str]:
+def _resolve_worker_timeout_details() -> tuple[
+    float, float, float, bool, bool, bool, str
+]:
     raw = (os.environ.get("KINDLY_HTML_TOTAL_TIMEOUT_SECONDS") or "").strip()
     used_default = False
     invalid = False
@@ -512,7 +532,11 @@ def _ensure_no_proxy_localhost() -> None:
     - External navigation uses Chromium's network stack, not urllib.
     - We only need to guarantee loopback bypass for the local DevTools endpoint.
     """
-    raw = (os.environ.get("KINDLY_NODRIVER_ENSURE_NO_PROXY_LOCALHOST") or "1").strip().lower()
+    raw = (
+        (os.environ.get("KINDLY_NODRIVER_ENSURE_NO_PROXY_LOCALHOST") or "1")
+        .strip()
+        .lower()
+    )
     if raw in ("0", "false", "no", "off"):
         return
 
@@ -608,7 +632,9 @@ async def _launch_chromium(
     )
 
 
-async def _terminate_process(proc: asyncio.subprocess.Process, *, grace_seconds: float = 1.5) -> None:
+async def _terminate_process(
+    proc: asyncio.subprocess.Process, *, grace_seconds: float = 1.5
+) -> None:
     try:
         if proc.returncode is not None:
             return
@@ -724,11 +750,15 @@ async def _fetch_html(
     chrome_proc: asyncio.subprocess.Process | None = None
     reuse_requested = reuse_browser
     if reuse_requested and (not remote_host or not remote_port):
-        raise RuntimeError("reuse_browser requested but remote host/port was not provided.")
+        raise RuntimeError(
+            "reuse_browser requested but remote host/port was not provided."
+        )
 
     sandbox_enabled = _resolve_sandbox_enabled()
     # Always resolve the browser executable path so we can pass it to uc.start()
-    resolved_browser_executable_path = _resolve_browser_executable_path(browser_executable_path)
+    resolved_browser_executable_path = _resolve_browser_executable_path(
+        browser_executable_path
+    )
     is_snap = False
     attempts = 1
     base_backoff_seconds = 0.0
@@ -746,7 +776,9 @@ async def _fetch_html(
         attempts = _resolve_start_retry_attempts()
         base_backoff_seconds = _resolve_retry_backoff_seconds()
         snap_multiplier = _resolve_snap_backoff_multiplier() if is_snap else 1.0
-        devtools_ready_timeout_seconds = _resolve_devtools_ready_timeout_seconds() * snap_multiplier
+        devtools_ready_timeout_seconds = (
+            _resolve_devtools_ready_timeout_seconds() * snap_multiplier
+        )
         _emit_diag(
             "worker.config",
             "Resolved browser configuration",
@@ -878,7 +910,11 @@ async def _fetch_html(
             _emit_diag(
                 "worker.navigate_cdp_failed",
                 "CDP navigation failed",
-                {"target_id": target_id, "url": target_url, "error": type(exc).__name__},
+                {
+                    "target_id": target_id,
+                    "url": target_url,
+                    "error": type(exc).__name__,
+                },
             )
             raise
         if frame_id:
@@ -1022,7 +1058,10 @@ async def _fetch_html(
             return await _run_navigation()
         except Exception as exc:
             msg = str(exc).lower()
-            if "failed to connect to browser" in msg or "devtools endpoint did not become ready" in msg:
+            if (
+                "failed to connect to browser" in msg
+                or "devtools endpoint did not become ready" in msg
+            ):
                 raise RuntimeError(
                     f"Failed to connect to pooled browser at {remote_host}:{remote_port}."
                 ) from exc
@@ -1073,10 +1112,14 @@ async def _fetch_html(
                             # `--proxy-server` carries KINDLY_CHROME_PROXY verbatim, which
                             # may embed credentials. Redact the emitted copy only; Chromium
                             # still receives the real `chromium_args` below.
-                            "args": [redact_url_credentials(arg) for arg in chromium_args],
+                            "args": [
+                                redact_url_credentials(arg) for arg in chromium_args
+                            ],
                         },
                     )
-                    chrome_proc = await _launch_chromium(resolved_browser_executable_path, chromium_args)
+                    chrome_proc = await _launch_chromium(
+                        resolved_browser_executable_path, chromium_args
+                    )
                     devtools_started = time.monotonic()
                     _emit_diag(
                         "worker.devtools_wait_start",
@@ -1099,7 +1142,9 @@ async def _fetch_html(
                         {
                             "host": host,
                             "port": port,
-                            "wait_ms": int((time.monotonic() - devtools_started) * 1000),
+                            "wait_ms": int(
+                                (time.monotonic() - devtools_started) * 1000
+                            ),
                         },
                     )
 
@@ -1126,7 +1171,10 @@ async def _fetch_html(
                     if chrome_proc is not None:
                         await _terminate_process(chrome_proc)
                         chrome_proc = None
-                    if attempt >= attempts - 1 or not _is_retryable_browser_connect_error(exc):
+                    if (
+                        attempt >= attempts - 1
+                        or not _is_retryable_browser_connect_error(exc)
+                    ):
                         raise
                     backoff = base_backoff_seconds * (2**attempt) * snap_multiplier
                     await asyncio.sleep(backoff)
@@ -1139,7 +1187,10 @@ async def _fetch_html(
             return await _run_navigation()
         except Exception as exc:
             msg = str(exc).lower()
-            if "failed to connect to browser" in msg or "devtools endpoint did not become ready" in msg:
+            if (
+                "failed to connect to browser" in msg
+                or "devtools endpoint did not become ready" in msg
+            ):
                 is_root = False
                 try:
                     is_root = hasattr(os, "geteuid") and os.geteuid() == 0
@@ -1169,7 +1220,9 @@ async def _main_async(args: argparse.Namespace) -> int:
     original_stderr = sys.stderr
     global _DIAG_ENABLED, _DIAG_REQUEST_ID, _DIAG_STREAM, _DIAG_STARTED
     _DIAG_ENABLED = _diagnostics_enabled()
-    _DIAG_REQUEST_ID = (os.environ.get("KINDLY_REQUEST_ID") or "unknown").strip() or "unknown"
+    _DIAG_REQUEST_ID = (
+        os.environ.get("KINDLY_REQUEST_ID") or "unknown"
+    ).strip() or "unknown"
     _DIAG_STREAM = original_stderr
     _DIAG_STARTED = time.monotonic()
     if _DIAG_ENABLED:
@@ -1276,11 +1329,91 @@ async def _main_async(args: argparse.Namespace) -> int:
     return 0
 
 
+_PARENT_WATCHER: subprocess.Popen[bytes] | None = None
+
+
+def _spawn_parent_watcher() -> None:
+    """Stand up the watcher that kills this worker when its server dies, on darwin
+
+    Linux ties the worker to its server in the kernel, by the
+    ``prctl(PR_SET_PDEATHSIG)`` that :func:`_die_with_parent_from_env` asks
+    for. macOS sends a worker no parent-death signal, and this worker is a
+    threaded process that must not ``fork`` (see ``parent_death.py``'s
+    docstring), so it starts a fresh ``python -P -S`` running the spawned form
+    of ``parent_death.py``'s watcher instead: watching the server's pid, and
+    killing this worker's pid **alone** when that death comes. The worker
+    leads no process group of its own -- it shares its server's -- so a group
+    kill here would take every sibling sharing that group with it; the
+    browser's own wrapper watcher sees the worker die next and closes the
+    browser, which is what completes the chain. The watcher also watches the
+    worker it protects, so it exits by itself when the worker exits by any
+    path, which is why the terminate in :func:`_stop_parent_watcher` is
+    belt-and-braces and idempotent.
+
+    Best effort, like the Linux tie: a watcher that cannot be spawned leaves
+    the worker running unprotected, which is how every worker ran before,
+    instead of not running. Where ``parent_death.py`` is not a file on disk
+    (a zipped install) no watcher is spawned at all, by the same rule
+    ``_wrap_command`` returns the command unwrapped under: the spawn would
+    start an interpreter that cannot open its script, which dies at once and
+    silently -- a watcher that "was spawned" and protects nothing. Nothing is
+    printed, by the worker or by the watcher: the watcher's streams are
+    discarded.
+    """
+    global _PARENT_WATCHER
+    if sys.platform != "darwin" or not os.path.isfile(parent_death.__file__):
+        return
+    parent_pid = os.environ.get(PARENT_PID_ENV, "")
+    if not parent_pid.isdigit():
+        return
+    worker_pid = str(os.getpid())
+    with contextlib.suppress(Exception):
+        _PARENT_WATCHER = subprocess.Popen(
+            [
+                sys.executable,
+                "-P",
+                "-S",
+                parent_death.__file__,
+                "--watch",
+                parent_pid,
+                "--guard",
+                worker_pid,
+                "--kill",
+                worker_pid,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def _stop_parent_watcher() -> None:
+    """Terminate the watcher a normal exit leaves behind, if there is one
+
+    The watcher exits by itself on seeing this worker die -- that is its
+    ``--guard`` filter, which watches the worker's pid -- so this is
+    belt-and-braces, and it tolerates a watcher that has already gone:
+    ``Popen.terminate`` on a process that has exited or been reaped signals
+    nothing. The kill paths are idempotent on both sides.
+    """
+    if _PARENT_WATCHER is None:
+        return
+    with contextlib.suppress(Exception):
+        _PARENT_WATCHER.terminate()
+
+
 def main() -> int:
     # First, before anything can hang: a worker whose server died answers to nobody.
     _die_with_parent_from_env()
+    # Then, also before anything can hang: on darwin the kernel sends no
+    # parent-death signal, so the worker stands up the watcher that will kill
+    # it when its server dies. (`_spawn_parent_watcher` is a no-op where the
+    # platform gate or the absent server pid takes it out.)
+    _spawn_parent_watcher()
 
-    parser = argparse.ArgumentParser(description="Fetch rendered HTML via headless nodriver.")
+    parser = argparse.ArgumentParser(
+        description="Fetch rendered HTML via headless nodriver."
+    )
     parser.add_argument("--url", required=True)
     parser.add_argument("--referer", required=False, default=None)
     parser.add_argument("--user-agent", required=True)
@@ -1304,6 +1437,10 @@ def main() -> int:
         # still emit *some* error detail to the parent process.
         _safe_write_text(original_stderr, f"{type(exc).__name__}: {exc}")
         return 1
+    finally:
+        # Belt-and-braces: the watcher exits on seeing this worker die, whatever
+        # the path, so a normal exit only has to be sure of it.
+        _stop_parent_watcher()
 
 
 if __name__ == "__main__":
