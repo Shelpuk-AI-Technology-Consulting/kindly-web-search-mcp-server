@@ -418,6 +418,23 @@ the module would otherwise look arbitrary:
   documents no maximum, as Serply does, but because nothing is known about its
   bound at all; see the unverified-wire-format entry in §14.
 
+**SerpApi, added after apifare, is appended last**, so a deployment that already
+had a key keeps its provider — `test_search_router.py::test_prefers_apifare_over_serpapi_when_both_keys`
+pins the adjacent pair. It follows the E5-8 layout: `tests/test_serpapi_unit.py`
+for the request and the parsing, a row in the shared error-path table, a row in
+the credential-disclosure sweep, and an opt-in `tests/test_serpapi_live.py`.
+Three choices in the module would otherwise look arbitrary:
+
+- **The key travels in the query string**, so its disclosure row is
+  `carried_in_url=True`. SerpApi answers `401` when the key is sent as
+  `Authorization: Bearer` or `X-Api-Key` instead, checked live on 2026-12-30.
+- **No result count is sent**, because the `google_light` engine documents none.
+  The list is capped locally, and one tool call spends one search.
+- **An absent `organic_results` list returns `[]` only when the response says
+  `organic_results_state: "Fully empty"`**, which is how SerpApi reports that
+  nothing matched. Any other missing or reshaped list raises, so SerpApi sits on
+  the raising side of the split §14 records.
+
 **Launch-argument and sandbox decisions.** `_build_chromium_launch_args`,
 `_resolve_sandbox_enabled`, `_resolve_browser_executable_path`,
 `_resolve_start_retry_attempts`, `_resolve_snap_backoff_multiplier`,
@@ -3070,7 +3087,7 @@ The **Today** column describes *test coverage*, not implementation status.
 | Subsystem / behaviour | Today | Target layer | CI job | Owner |
 |---|---|---|---|---|
 | Provider routing, strict order, no fallback | covered | L1 | `fast` | |
-| Per-provider response parsing | covered (E5-8; Serply in PR #94; apifare in PR #95) — §3.1 records what landed | L1 | `fast` | |
+| Per-provider response parsing | covered (E5-8; Serply in PR #94; apifare in PR #95; SerpApi after it) — §3.1 records what landed | L1 | `fast` | |
 | Provider errors: 401, 429, malformed JSON, timeout, empty | covered (E5-8) — every provider, one table | L1 (`httpx.MockTransport`) | `fast` | |
 | Provider registry ⇄ docs | covered | L2 | `fast` | |
 | StackExchange / GitHub issues / GitHub discussions / Wikipedia | partial — parsing covered, failure paths thin | L1 + L2 | `fast` | |
@@ -4855,8 +4872,8 @@ is nothing to test.
   error message. CLOSED**, with a second disclosure of the same class found and
   closed alongside it. `serpbase.py` **then** put `api_key` in the request
   `params` (it no longer does — the provider went POST-only and the key moved to
-  an `X-API-Key` header, so SearXNG is now the only credential reachable through
-  a URL; the incident is kept as written because it is what happened);
+  an `X-API-Key` header, so SearXNG's and SerpApi's are now the only credentials
+  reachable through a URL; the incident is kept as written because it is what happened);
   `httpx.HTTPStatusError`'s message quotes the full URL, key included; and
   `search_web` was called with no `except` around it, so the provider exception
   propagated out of the MCP tool and FastMCP rendered its message into the

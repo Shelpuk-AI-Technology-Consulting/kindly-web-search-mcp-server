@@ -1,4 +1,4 @@
-"""Search providers (Serper → SerpBase → Tavily → SearXNG → Sofya → You.com → Serply → apifare).
+"""Search providers (Serper → SerpBase → Tavily → SearXNG → Sofya → You.com → Serply → apifare → SerpApi).
 
 :data:`PROVIDERS` is the single source of truth for which providers exist, what
 configures them, and the order they are selected in. Adding a provider means
@@ -20,6 +20,7 @@ from ..models import WebSearchResult
 from ..utils.diagnostics import Diagnostics
 from .apifare import search_apifare
 from .searxng import search_searxng
+from .serpapi import search_serpapi
 from .serpbase import search_serpbase
 from .serper import search_serper
 from .serply import search_serply
@@ -41,6 +42,7 @@ __all__ = [
     "provider_env_vars",
     "search_apifare",
     "search_searxng",
+    "search_serpapi",
     "search_serpbase",
     "search_serper",
     "search_serply",
@@ -72,8 +74,8 @@ class SearchProviderTransportError(RuntimeError):
     FastMCP tool returns, it would reach the MCP client, which for this server is
     an LLM agent. This is not hypothetical: it happened, with SerpBase's
     ``api_key`` query parameter, and `.system_design/TEST_SUITE.md` section 14
-    records it. SerpBase has since moved to a header; SearXNG keeps the shape
-    alive, so the concrete reason is still a live one rather than a precaution
+    records it. SerpBase has since moved to a header; SearXNG and SerpApi keep
+    the shape alive, so the concrete reason is still a live one rather than a precaution
     against a future provider.
 
     The URL is dropped rather than filtered. Stripping parameters whose names
@@ -166,6 +168,9 @@ PROVIDERS: tuple[SearchProviderSpec, ...] = (
     SearchProviderSpec(
         "apifare", "apifare", "APIFARE_TOKEN", "search_apifare", "has_apifare_token"
     ),
+    SearchProviderSpec(
+        "serpapi", "SerpApi", "SERPAPI_API_KEY", "search_serpapi", "has_serpapi_key"
+    ),
 )
 
 
@@ -243,7 +248,7 @@ async def search_web(
         SearchProviderTransportError: If the selected provider's request fails at
             the HTTP layer. Replaces the ``httpx`` exception rather than letting
             it out, because that exception's message quotes the request URL --
-            which for SerpBase carries the API key. The original is chained as
+            which for SerpApi carries the API key. The original is chained as
             ``__cause__``.
     """
     # Read each provider's configuration once, so the selection and the emitted
