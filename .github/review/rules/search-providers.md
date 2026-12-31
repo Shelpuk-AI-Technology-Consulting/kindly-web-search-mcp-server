@@ -1,8 +1,8 @@
 # Rule: search providers (`search/`)
 
-Every search backend — Serper, SerpBase, Tavily, SearXNG, Sofya, You.com, Serply
-and apifare, in selection order — sits behind one registry. They share a single
-contract, which is why they share one rule file.
+Every search backend — Serper, SerpBase, Tavily, SearXNG, Sofya, You.com, Serply,
+apifare and SerpApi, in selection order — sits behind one registry. They share a
+single contract, which is why they share one rule file.
 
 ## Adding a provider touches more than `PROVIDERS`
 
@@ -83,14 +83,15 @@ Every provider module must:
    every new error path — a common shape is `raise ... f"{response.text}"` where
    the provider echoed the request back.
 
-   **SearXNG's base-URL userinfo is the credential that does not travel in a
-   header, and so is reachable through a URL.** SerpBase's `api_key` query
-   parameter used to be the other one; it moved to an `X-API-Key` header when the
+   **SearXNG's base-URL userinfo and SerpApi's `api_key` query parameter are the
+   credentials that do not travel in a header, and so are reachable through a
+   URL.** SerpApi accepts its key nowhere else. SerpBase's `api_key` query
+   parameter used to be one too; it moved to an `X-API-Key` header when the
    provider went POST-only, and `DisclosureCase.carried_in_url` in
    `tests/test_provider_credential_disclosure.py` is the record of which
    providers carry it where — read that rather than this sentence if they
-   disagree. Both have disclosed to the MCP client in the past — see
-   TEST_SUITE.md §14 — so
+   disagree. SearXNG and SerpBase have both disclosed to the MCP client in the
+   past — see TEST_SUITE.md §14 — so
    **anything derived from a request URL or from `SEARXNG_BASE_URL` is
    credential-bearing until shown otherwise**, including a log line. Redaction is
    not automatically the answer: `redact_url_credentials` matches `://user:pass@`

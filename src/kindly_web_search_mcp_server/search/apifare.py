@@ -3,9 +3,8 @@
 Queries apifare's metered ``dataforseo`` route and maps its organic results onto
 :class:`~kindly_web_search_mcp_server.models.WebSearchResult`. apifare resells
 search against a prepaid balance, so it is configured by a bearer token rather
-than a per-vendor API key. It is the last entry in
-:data:`~kindly_web_search_mcp_server.search.PROVIDERS`, so it serves a query only
-when ``APIFARE_TOKEN`` is the one provider variable configured.
+than a per-vendor API key. It serves a query only when no provider before it in
+:data:`~kindly_web_search_mcp_server.search.PROVIDERS` is configured.
 """
 
 from __future__ import annotations

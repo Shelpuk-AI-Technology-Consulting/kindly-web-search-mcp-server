@@ -10,6 +10,7 @@ def configure_logging() -> None:
 
     Goals:
     - Avoid noisy third-party logs during tool execution (especially `httpx` request logs).
+      `httpx` logs the full request URL at `INFO`, which can carry a provider's key.
     - Keep configuration idempotent so hosts can override it safely.
     """
     root = logging.getLogger()
